@@ -1,11 +1,13 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <driver/gpio.h>
+#include <esp32-hal-rgb-led.h>
 
 #include "Config.h"
 #include "Pid.h"
 #include "PidStore.h"
 #include "RelayTuner.h"
+#include "StatusLed.h"
 
 namespace {
 portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
@@ -29,8 +31,8 @@ void IRAM_ATTR encoderChanged() {
   portEXIT_CRITICAL_ISR(&encoderMux);
 }
 
-enum class State { WaitZero, Ready, NoFeedback, TuneArmed, Autotune };
 State state = State::WaitZero;
+StatusLed statusLed;
 Pid pid(config::kKp, config::kKi, config::kKd, 0.0f, config::kMaxDuty);
 EEPROMClass pidEeprom("motor_pid");
 using GainStore = PidStore<EEPROMClass>;
@@ -55,6 +57,15 @@ float setpointRpm = 0.0f;
 float rawRpm = 0.0f;
 float measuredRpm = 0.0f;
 int duty = 0;
+
+void updateStatusLed(uint32_t nowMs) {
+  if (!config::kStatusLedEnabled) return;
+  statusLed.update(state, duty > 0, nowMs, config::kStatusLedBrightness,
+                   [](RgbColor color) {
+                     // One short blocking RMT frame, only when the color changes.
+                     neopixelWrite(config::kStatusLedPin, color.red, color.green, color.blue);
+                   });
+}
 
 void stopMotor() {
   ledcWrite(config::kPwmChannel, 0);
@@ -369,6 +380,7 @@ void setup() {
   ledcSetup(config::kPwmChannel, config::kPwmFrequencyHz, config::kPwmBits);
   ledcAttachPin(config::kPwmPin, config::kPwmChannel);
   stopMotor();
+  updateStatusLed(millis());  // Initialize RGB only after disabling motor drive.
 
   // Storage initialization/loading happens with STBY low, before encoder interrupts.
   const char* bootGainMessage = loadBootGains();
@@ -402,6 +414,7 @@ void loop() {
     control(nowMs, elapsedUs * 1.0e-6f);
   }
   serialCommands(nowMs);
+  updateStatusLed(nowMs);
   if (pendingMessage[0]) {
     const size_t length = strlen(pendingMessage);
     if (Serial.availableForWrite() >= static_cast<int>(length)) {

@@ -21,7 +21,7 @@ def main():
     if args.sanitize:
         flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]
     with tempfile.TemporaryDirectory(prefix="esp32-control-tests-") as directory:
-        for name in ("pid", "autotune", "storage", "firmware"):
+        for name in ("pid", "autotune", "storage", "status_led", "firmware"):
             binary = Path(directory) / name
             print(f"Building and running {name} tests", flush=True)
             subprocess.run(compiler + flags + [str(root / "tests" / f"test_{name}.cpp"),

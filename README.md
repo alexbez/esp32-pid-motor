@@ -1,10 +1,11 @@
-# ESP32 JGA25-370 PID speed controller
+# ESP32-S3 JGA25-370 PID speed controller
 
-PlatformIO / Arduino firmware for a generic **ESP32 DevKit (classic ESP32)**,
+PlatformIO / Arduino firmware for an **ESP32-S3-DevKitC-1**,
 a JGA25-370 12 V geared DC motor, and TB6612FNG channel A. A 10 kΩ potentiometer
 commands **output-shaft RPM**, from stopped to a configurable limit. Rotation
 is in one fixed direction; the encoder is on the motor shaft, before the 103:1
-gearbox. No external software libraries are needed.
+gearbox. The onboard addressable RGB LED displays controller status.
+No external software libraries are needed.
 
 An optional **supervised PID autotune** mode can identify candidate gains using
 a bounded two-level PWM experiment. It is explicitly armed over Serial and never
@@ -29,27 +30,52 @@ starts at boot or automatically changes your active PID gains.
   outputs, pull A and B up to **3.3 V** (typically 4.7–10 kΩ); verify there are
   no onboard pullups to a higher voltage. Do not assume encoder wire colors.
 
+## Supported board and migration from classic ESP32
+
+The PlatformIO board profile is `esp32-s3-devkitc-1`: **8 MB Quad-SPI flash,
+PSRAM disabled** (N8 profile). Match the flash/memory settings to your actual
+module before flashing; this does not configure every ESP32-S3 board or
+Octal-flash/PSRAM variant automatically. The firmware does not require PSRAM.
+
+The default RGB pin is **GPIO38 for DevKitC-1 v1.1**. The original v1.0 board
+uses **GPIO48**: change `kStatusLedPin` in `include/Config.h` for that revision.
+Other S3 boards/clones may have different RGB wiring or no addressable LED;
+check the schematic, change the pin, or set `kStatusLedEnabled = false`.
+There is no LED-pin autodetection. See
+[Espressif's board/revision guide](https://documentation.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/user_guide_v1.1.html).
+
+**Rewire from the old classic-ESP32 version using the table below.** The old
+GPIO25/26/27/32/33/34 assignments must not be reused blindly: the S3 has different
+ADC and flash/PSRAM restrictions. The new map avoids strapping pins, flash/PSRAM,
+native USB GPIO19/20, UART0 GPIO43/44, and the RGB LED pin.
+
+Recheck pot endpoints, encoder polarity, RPM calibration, and PID behavior after
+changing boards. Saved gains stay on the old board's flash; they are not copied
+by uploading firmware to a new board. Use validated compiled defaults or retune
+on the new hardware.
+
 ## Wiring
 
 Disconnect power while wiring.
 
-| Connection | ESP32 / supply |
+| Connection | ESP32-S3 / supply |
 | --- | --- |
 | TB6612 VCC (logic) | 3.3 V |
 | TB6612 VM | Regulated, current-limited 12 V motor supply |
 | TB6612 GND | Motor supply negative and ESP32 GND |
-| TB6612 PWMA | GPIO25 |
-| TB6612 AIN1 | GPIO26 |
-| TB6612 AIN2 | GPIO27 |
-| TB6612 STBY | GPIO14, with external 10 kΩ pulldown to GND |
+| TB6612 PWMA | GPIO7 |
+| TB6612 AIN1 | GPIO15 |
+| TB6612 AIN2 | GPIO16 |
+| TB6612 STBY | GPIO17, with external 10 kΩ pulldown to GND |
 | TB6612 AO1 / AO2 | Motor terminals |
-| Encoder A / B | GPIO32 / GPIO33, 3.3 V-compatible signals only |
+| Encoder A / B | GPIO5 / GPIO6, 3.3 V-compatible signals only |
 | Encoder VCC / GND | According to encoder specification / common GND |
 | Potentiometer outer terminals | 3.3 V and GND |
-| Potentiometer wiper | GPIO34 |
+| Potentiometer wiper | GPIO4 (ADC1_CH3) |
+| Onboard RGB LED data | GPIO38 (v1.1), or configure GPIO48 for v1.0; no external wire |
 
-GPIO34 is ADC1, avoiding the classic ESP32 ADC2/Wi-Fi conflict. A roughly
-100 nF capacitor from wiper to GND can reduce noise. Swap the pot outer terminals
+GPIO4 is an ESP32-S3 ADC1 input. A roughly 100 nF capacitor from wiper to GND
+can reduce noise. Swap the pot outer terminals
 if its direction is reversed. An optional 100 kΩ wiper-to-GND resistor gives a
 disconnected wiper a defined low reading, but slightly changes its response.
 This is not a safety-rated input circuit.
@@ -85,20 +111,76 @@ Edit `include/Config.h`:
 
 ## Build, upload, monitor
 
-From this directory, with PlatformIO Core installed:
+Keep the motor's 12 V supply disconnected while flashing. This project pins
+`espressif32@6.9.0`, using Arduino-ESP32 2.x LEDC, EEPROM, and RGB/RMT APIs.
+Choose the firmware environment to match the USB connector you will use for
+**runtime telemetry and commands**.
+
+### Native ESP32-S3 USB (default)
+
+Connect the board's native **USB** connector, not the **UART** connector.
+`esp32-s3-devkitc-1` enables USB CDC on boot; the board profile selects hardware
+USB Serial/JTAG mode. From the project directory:
 
 ```sh
+pio device list
 pio run
-pio run --target upload
-pio device monitor --baud 115200
+pio run --target upload --upload-port /dev/cu.usbmodemYOUR_PORT
+pio device monitor --environment esp32-s3-devkitc-1 --port /dev/cu.usbmodemYOUR_PORT --baud 115200
 ```
 
-The default environment is `esp32dev`; change the board and wiring for your
-actual module. This project pins `espressif32@6.9.0` (Arduino-ESP32 2.x LEDC API).
-It is not an ESP32-C3/S3 pinout. To choose a serial port, use `pio device list`
-and add `--upload-port /dev/cu.YOUR_PORT` or `--port /dev/cu.YOUR_PORT` as appropriate.
-Opening the serial monitor can reset some boards, requiring the zero-pot interlock
-to be satisfied again.
+Replace example port names with those from `pio device list`. The port may
+change after flashing/reset; list devices again if needed. On first upload or
+if automatic download fails, hold **BOOT**, tap **RESET/EN**, release BOOT, then
+retry. Close the monitor before uploading. The firmware does not wait for a
+serial connection before running its interlocks/control loop.
+
+### Board's USB-to-UART bridge
+
+Use the **UART** connector and select `esp32-s3-devkitc-1-uart`. This environment
+keeps `Serial` on UART0 (GPIO43/44) rather than native USB:
+
+```sh
+pio run --environment esp32-s3-devkitc-1-uart
+pio run --environment esp32-s3-devkitc-1-uart --target upload --upload-port /dev/cu.usbserial-YOUR_PORT
+pio device monitor --environment esp32-s3-devkitc-1-uart --port /dev/cu.usbserial-YOUR_PORT --baud 115200
+```
+
+Use the same environment consistently for build, upload, and monitor. The
+default native-USB firmware does not send its runtime `Serial` telemetry to
+the UART bridge; the UART variant does not send it to native USB.
+Some boards reset when a monitor connects, requiring the zero-pot interlock
+again. Initial boot messages may be missed: reset with the monitor open or send
+`?` for commands and `v` for active coefficients.
+
+## Onboard RGB status LED
+
+| Controller condition | RGB indication |
+| --- | --- |
+| `WAIT_ZERO` — boot/rearm, serial stop, tuning completion/abort, or storage command | Amber blink, 1 Hz |
+| `READY`, PWM zero | Steady green |
+| `READY`, PWM above zero | Steady cyan |
+| `NO_FEEDBACK` latched fault | Fast red blink, 4 Hz |
+| `TUNE_ARMED`, waiting for pot enable | Blue blink, 1 Hz |
+| `AUTOTUNE` active | Magenta blink, 2 Hz |
+
+Blink patterns have equal on/off time. Configure `kStatusLedBrightness`
+(per-channel 0–255, default 16), `kStatusLedPin`, and `kStatusLedEnabled`
+in `include/Config.h`, then rebuild/upload. The LED is WS2812-style addressable,
+not a three-pin analog RGB device. The pinned framework's `neopixelWrite()`
+uses GRB wire order and RMT; motor PWM still uses LEDC. If a clone displays the
+wrong colors, verify its LED type/color order before relying on this legend.
+
+Patterns are scheduled using `millis()` with no blink delays. A color frame is
+sent only on a change, via a short **blocking** RMT transfer; the API is not
+fully asynchronous. The first indication is initialized after disabling the
+motor driver. Flash operations can briefly pause blinking while the motor is off.
+
+The LED reports firmware state, **not a safety guarantee or shaft-motion sensor**:
+green means PWM is zero, but the motor can still coast. Tuning/EEPROM failures
+that return to `WAIT_ZERO` show amber; consult Serial for the precise reason.
+The LED cannot indicate every electrical fault or an MCU hang, and may retain
+an old color during a reset/hang. Always retain the physical motor-power cutoff.
 
 ## Operation and commissioning
 
@@ -159,7 +241,7 @@ match your particular motor.
 
 1. With motor power still disconnected, open the 115200-baud monitor. Sweep the
    pot slowly and allow about one second for the filtered `pot` column to settle.
-   It should rise monotonically from near 0 to near 1. The classic ESP32 ADC is
+   It should rise monotonically from near 0 to near 1. The ESP32-S3 ADC is
    not a precision voltmeter and may saturate before the pot reaches its end.
 2. Confirm the minimum position reads comfortably below `kPotZeroThreshold`
    (default 0.03). Above that deadband, the requested speed is
@@ -327,8 +409,8 @@ raising it farther does not raise the fixed tuning target or adjust relay PWM.
 
 ### Serial commands
 
-Open `pio device monitor --baud 115200` from the project directory (add
-`--port /dev/cu.YOUR_PORT` if needed). Type a **single lowercase character**;
+Open the 115200-baud monitor for your selected USB/UART environment as described
+above. Type a **single lowercase character**;
 commands execute as soon as received, with no Enter required. CR/LF are ignored.
 If the monitor is in line-entry mode, press Enter to send the character.
 
@@ -533,12 +615,15 @@ a different compiler if needed.
 - `test_storage.cpp`: save/load round trips, simulated reboot, unchanged-save
   suppression, invalid/missing/corrupt/version-mismatched data, gain validation,
   and initialization/commit failure behavior.
+- `test_status_led.cpp`: status colors, blink boundaries/rates, brightness,
+  timer extremes, and suppression of redundant LED writes.
 - `test_firmware.cpp`: actual firmware compiled against minimal Arduino fakes;
   verifies arm/enable, zero/serial abort, rearming, armed timeout, no-feedback
   and speed/encoder faults, successful stop, stopped-only gain application,
   control progress under serial backpressure, stopped-only EEPROM commands,
-  boot fallback/loading, saved versus temporary defaults, and storage failures.
+  boot fallback/loading, saved versus temporary defaults, storage failures,
+  and onboard RGB state-to-output integration.
 
 These tests do not validate electrical wiring, real interrupt timing, actual
-ADC/UART/flash behavior, motor current, or physical closed-loop stability. Bench
-validation is required before relying on autotuned gains.
+ADC/USB/UART/flash/RMT behavior, LED wiring, motor current, or physical closed-loop
+stability. Bench validation is required before relying on autotuned gains.

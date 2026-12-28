@@ -20,7 +20,10 @@ constexpr int CHANGE = 3, ADC_11db = 3;
 namespace fake {
 extern int adc;
 extern int pwm;
-extern int pins[40];
+extern int pins[49];
+extern int ledPin;
+extern uint8_t ledRed, ledGreen, ledBlue;
+extern unsigned ledWrites;
 extern uint32_t nowMs;
 }
 

@@ -7,7 +7,10 @@
 namespace fake {
 int adc = 0;
 int pwm = 0;
-int pins[40]{};
+int pins[49]{};
+int ledPin = -1;
+uint8_t ledRed = 0, ledGreen = 0, ledBlue = 0;
+unsigned ledWrites = 0;
 uint32_t nowMs = 0;
 }
 FakeSerial Serial;
@@ -17,9 +20,13 @@ void resetFirmware(bool eraseEeprom = true) {
   if (eraseEeprom) pidEeprom.erase();
   fake::adc = fake::pwm = 0;
   fake::nowMs = 0;
+  fake::ledPin = -1;
+  fake::ledRed = fake::ledGreen = fake::ledBlue = 0;
+  fake::ledWrites = 0;
   for (int& pin : fake::pins) pin = 0;
   Serial = FakeSerial();
   state = State::WaitZero;
+  statusLed = StatusLed();
   tuner = RelayTuner();
   pid.setTunings(config::kKp, config::kKi, config::kKd);
   encoderCount = invalidTransitions = previousEncoderState = 0;
@@ -62,6 +69,34 @@ void assertStopped() {
 void assertGains(float kp, float ki, float kd) {
   const auto gains = pid.tunings();
   assert(gains.kp == kp && gains.ki == ki && gains.kd == kd);
+}
+
+void testStatusIndication() {
+  resetFirmware();
+  assertStopped();
+  assert(fake::ledPin == config::kStatusLedPin && fake::ledWrites == 1);
+  const uint8_t level = config::kStatusLedBrightness;
+  assert(fake::ledRed == level && fake::ledGreen == level / 2 && fake::ledBlue == 0);
+  updateStatusLed(0);
+  assert(fake::ledWrites == 1);  // Identical state/color does not resend an RMT frame.
+  state = State::Ready;
+  updateStatusLed(0);
+  assert(fake::ledRed == 0 && fake::ledGreen == level && fake::ledBlue == 0);
+  duty = 20;
+  updateStatusLed(0);
+  assert(fake::ledRed == 0 && fake::ledGreen == level && fake::ledBlue == level);
+  state = State::NoFeedback;
+  updateStatusLed(0);
+  assert(fake::ledRed == level && fake::ledGreen == 0 && fake::ledBlue == 0);
+  updateStatusLed(125);
+  assert(fake::ledRed == 0 && fake::ledGreen == 0 && fake::ledBlue == 0);
+  state = State::TuneArmed;
+  updateStatusLed(0);
+  assert(fake::ledRed == 0 && fake::ledGreen == 0 && fake::ledBlue == level);
+  state = State::Autotune;
+  updateStatusLed(0);
+  assert(fake::ledRed == level && fake::ledGreen == 0 && fake::ledBlue == level);
+  assertStopped();  // Updating indications never touches motor drive.
 }
 
 void testPersistenceCommands() {
@@ -256,5 +291,6 @@ int main() {
   assert(state == State::WaitZero);
   assertStopped();
   testPersistenceCommands();
+  testStatusIndication();
   std::puts("Firmware interlock tests passed");
 }
