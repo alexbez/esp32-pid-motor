@@ -15,6 +15,24 @@ uint32_t nowMs = 0;
 }
 FakeSerial Serial;
 
+#if defined(MOTOR_TDISPLAY_S3)
+namespace fake {
+bool displayInitOk = true;
+bool displayPublishOk = true;
+unsigned displayPublishes = 0;
+DashboardSnapshot lastDisplay;
+}
+bool beginTDisplayDashboard() {
+  assert(fake::pwm == 0 && fake::pins[config::kStandbyPin] == LOW);
+  return fake::displayInitOk;
+}
+bool publishTDisplayDashboard(const DashboardSnapshot& data) {
+  ++fake::displayPublishes;
+  fake::lastDisplay = data;
+  return fake::displayPublishOk;
+}
+#endif
+
 namespace {
 void resetFirmware(bool eraseEeprom = true) {
   if (eraseEeprom) pidEeprom.erase();
@@ -35,6 +53,13 @@ void resetFirmware(bool eraseEeprom = true) {
   zeroTiming = noFeedbackTiming = tuneSawZero = false;
   potFraction = rawPotFraction = requestedRpm = setpointRpm = rawRpm = measuredRpm = 0;
   pendingMessage[0] = '\0';
+  latestStatusMessage[0] = '\0';
+#if defined(MOTOR_TDISPLAY_S3)
+  dashboardReady = dashboardPublished = false;
+  lastDashboardMs = 0;
+  fake::displayPublishes = 0;
+  fake::lastDisplay = DashboardSnapshot();
+#endif
   setup();
 }
 void tick(float rpm = 0) {
@@ -72,6 +97,38 @@ void assertGains(float kp, float ki, float kd) {
 }
 
 void testStatusIndication() {
+#if defined(MOTOR_TDISPLAY_S3)
+  resetFirmware();
+  assertStopped();
+  assert(fake::ledWrites == 0 && fake::displayPublishes == 1);
+  assert(fake::lastDisplay.state == State::WaitZero);
+  ready();
+  send('v');
+  pendingMessage[0] = '\0';  // Serial has sent the line; screen must retain it.
+  publishDashboard(fake::nowMs);
+  assert(std::strstr(fake::lastDisplay.message, "active Kp="));
+  const unsigned sent = fake::displayPublishes;
+  publishDashboard(fake::nowMs + 99);
+  assert(fake::displayPublishes == sent);
+  state = State::Autotune;
+  requestedRpm = 50;
+  setpointRpm = 20;
+  measuredRpm = 19;
+  publishDashboard(fake::nowMs + 100);
+  assert(fake::displayPublishes == sent + 1);
+  assert(fake::lastDisplay.commandRpm == 20 && fake::lastDisplay.targetRpm == 20);
+  assert(fake::lastDisplay.actualRpm == 19);
+  updateStatusLed(fake::nowMs);
+  assert(fake::ledWrites == 0);
+
+  fake::displayInitOk = false;
+  resetFirmware();
+  assert(!dashboardReady && fake::displayPublishes == 0);
+  assert(std::strstr(latestStatusMessage, "LCD unavailable"));
+  ready();  // Display failure must not bypass or deadlock the normal interlocks.
+  assert(state == State::Ready);
+  fake::displayInitOk = true;
+#else
   resetFirmware();
   assertStopped();
   assert(fake::ledPin == config::kStatusLedPin && fake::ledWrites == 1);
@@ -97,6 +154,7 @@ void testStatusIndication() {
   updateStatusLed(0);
   assert(fake::ledRed == level && fake::ledGreen == 0 && fake::ledBlue == level);
   assertStopped();  // Updating indications never touches motor drive.
+#endif
 }
 
 void testPersistenceCommands() {

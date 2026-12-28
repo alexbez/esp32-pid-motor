@@ -59,6 +59,7 @@ inline int digitalPinToInterrupt(int pin) { return pin; }
 inline void attachInterrupt(int, void (*)(), int) {}
 inline uint32_t millis() { return fake::nowMs; }
 inline uint32_t micros() { return fake::nowMs * 1000; }
+inline void delay(uint32_t milliseconds) { fake::nowMs += milliseconds; }
 inline float constrain(float value, float low, float high) {
   return value < low ? low : (value > high ? high : value);
 }

@@ -1,11 +1,13 @@
 # ESP32-S3 JGA25-370 PID speed controller
 
-PlatformIO / Arduino firmware for an **ESP32-S3-DevKitC-1**,
-a JGA25-370 12 V geared DC motor, and TB6612FNG channel A. A 10 kΩ potentiometer
+PlatformIO / Arduino firmware for an **ESP32-S3-DevKitC-1** or
+**LilyGO T-Display S3**, controlling a JGA25-370 12 V geared DC motor through
+TB6612FNG channel A. A 10 kΩ potentiometer
 commands **output-shaft RPM**, from stopped to a configurable limit. Rotation
 is in one fixed direction; the encoder is on the motor shaft, before the 103:1
-gearbox. The onboard addressable RGB LED displays controller status.
-No external software libraries are needed.
+gearbox. DevKitC-1 uses its onboard RGB LED for status; the LilyGO target uses
+its LCD for status, live speed traces, and PID/command readouts.
+DevKitC-1 needs no external libraries; LilyGO uses pinned TFT_eSPI.
 
 An optional **supervised PID autotune** mode can identify candidate gains using
 a bounded two-level PWM experiment. It is explicitly armed over Serial and never
@@ -30,12 +32,12 @@ starts at boot or automatically changes your active PID gains.
   outputs, pull A and B up to **3.3 V** (typically 4.7–10 kΩ); verify there are
   no onboard pullups to a higher voltage. Do not assume encoder wire colors.
 
-## Supported board and migration from classic ESP32
+## Supported boards and migration from classic ESP32
 
-The PlatformIO board profile is `esp32-s3-devkitc-1`: **8 MB Quad-SPI flash,
+The **default** PlatformIO board profile is `esp32-s3-devkitc-1`: **8 MB Quad-SPI flash,
 PSRAM disabled** (N8 profile). Match the flash/memory settings to your actual
 module before flashing; this does not configure every ESP32-S3 board or
-Octal-flash/PSRAM variant automatically. The firmware does not require PSRAM.
+Octal-flash/PSRAM variant automatically. DevKitC-1 firmware does not require PSRAM.
 
 The default RGB pin is **GPIO38 for DevKitC-1 v1.1**. The original v1.0 board
 uses **GPIO48**: change `kStatusLedPin` in `include/Config.h` for that revision.
@@ -54,11 +56,18 @@ changing boards. Saved gains stay on the old board's flash; they are not copied
 by uploading firmware to a new board. Use validated compiled defaults or retune
 on the new hardware.
 
+The separate `lilygo-t-display-s3` target supports the standard non-touch
+**1.9-inch 170×320 ST7789 T-Display S3**, with 16 MB flash and 8 MB OPI PSRAM.
+It has a different motor pin map and uses the LCD instead of RGB. See the
+dedicated LilyGO section below. This is **not** a target for T-Display AMOLED,
+Pro, MIDI, or touch controls.
+
 ## Wiring
 
-Disconnect power while wiring.
+Disconnect power while wiring. This table is for **DevKitC-1 only**; use the
+LilyGO table below when building `lilygo-t-display-s3`.
 
-| Connection | ESP32-S3 / supply |
+| Connection | DevKitC-1 / supply |
 | --- | --- |
 | TB6612 VCC (logic) | 3.3 V |
 | TB6612 VM | Regulated, current-limited 12 V motor supply |
@@ -111,8 +120,8 @@ Edit `include/Config.h`:
 
 ## Build, upload, monitor
 
-Keep the motor's 12 V supply disconnected while flashing. This project pins
-`espressif32@6.9.0`, using Arduino-ESP32 2.x LEDC, EEPROM, and RGB/RMT APIs.
+Keep the motor's 12 V supply disconnected while flashing. DevKitC-1 environments
+pin `espressif32@6.9.0`, using Arduino-ESP32 2.x LEDC, EEPROM, and RGB/RMT APIs.
 Choose the firmware environment to match the USB connector you will use for
 **runtime telemetry and commands**.
 
@@ -155,6 +164,9 @@ again. Initial boot messages may be missed: reset with the monitor open or send
 
 ## Onboard RGB status LED
 
+This section applies to the DevKitC-1 targets only. LilyGO never sends RGB data:
+GPIO38 is its LCD backlight.
+
 | Controller condition | RGB indication |
 | --- | --- |
 | `WAIT_ZERO` — boot/rearm, serial stop, tuning completion/abort, or storage command | Amber blink, 1 Hz |
@@ -181,6 +193,126 @@ green means PWM is zero, but the motor can still coast. Tuning/EEPROM failures
 that return to `WAIT_ZERO` show amber; consult Serial for the precise reason.
 The LED cannot indicate every electrical fault or an MCU hang, and may retain
 an old color during a reset/hang. Always retain the physical motor-power cutoff.
+
+## LilyGO T-Display S3 target and live dashboard
+
+Select environment **`lilygo-t-display-s3`** for the standard 1.9-inch,
+170×320, non-touch ST7789 board. The existing default environment and both
+DevKitC-1 targets are unchanged.
+
+### LilyGO-specific motor wiring
+
+**Do not reuse the DevKitC-1 wiring.** On this board GPIO5–9 are LCD controls,
+GPIO15 enables peripheral power, and GPIO38 drives the backlight.
+
+| Connection | T-Display S3 pin |
+| --- | --- |
+| 10 kΩ potentiometer wiper | GPIO1 / ADC1_CH0 |
+| Encoder A / B | GPIO2 / GPIO10 |
+| TB6612 PWMA | GPIO11 |
+| TB6612 AIN1 / AIN2 | GPIO12 / GPIO13 |
+| TB6612 STBY | GPIO17, external 10 kΩ pulldown to GND |
+| Pot outer terminals | 3.3 V / GND |
+| Encoder supply / output levels | Follow encoder specification; A/B must be 3.3 V-compatible |
+| TB6612 logic VCC / VM | 3.3 V / separate current-limited 12 V motor supply |
+| All grounds | Common ground |
+
+GPIO4 belongs to the onboard battery-voltage circuit and must not be used for
+the potentiometer. GPIO17 repurposes I2C SCL: **do not attach touch/I2C/SD
+shields or devices to these motor pins**. GPIO11–13 also conflict with the
+optional SD shield. Buttons GPIO0/14 and native USB GPIO19/20 remain reserved.
+The motor pins are on the standard board's header rows; identify pins by GPIO
+label, not physical header position or wire color.
+
+The LCD uses GPIO5/6/7/8/9 and data GPIO39/40/41/42/45/46/47/48.
+The firmware drives peripheral power GPIO15 high and backlight GPIO38 high.
+No external RGB LED wiring is used. Keep the existing supply/current/level
+shifting precautions and physical cutoff; never apply 12 V to the LilyGO board.
+See the [vendor's pinout and examples](https://github.com/Xinyuan-LilyGO/T-Display-S3).
+
+### Build, flash, and monitor LilyGO
+
+The target pins **`espressif32@6.5.0` / Arduino-ESP32 2.0.14** and
+**`bodmer/TFT_eSPI@2.5.43`** independently of the DevKitC-1 targets. LilyGO
+documents compatibility issues between its parallel TFT_eSPI driver and newer
+Arduino cores; do not casually replace this environment's core version.
+PlatformIO installs the dependency for this target only. Its board profile and
+`BOARD_HAS_PSRAM` enable the board's OPI PSRAM.
+
+The project-owned `include/TDisplaySetup.h` supplies the vendor setup-206
+parallel LCD mapping via build flags. There is no need to edit files inside
+`.pio/libdeps` or globally modify TFT_eSPI's `User_Setup_Select.h`.
+
+From the project directory, with motor power disconnected:
+
+```sh
+pio run --environment lilygo-t-display-s3
+pio run --environment lilygo-t-display-s3 --target upload --upload-port /dev/cu.usbmodemYOUR_PORT
+pio device monitor --environment lilygo-t-display-s3 --port /dev/cu.usbmodemYOUR_PORT --baud 115200
+```
+
+Use `pio device list` to find the actual USB-C/native-USB port. If upload does
+not connect, hold BOOT, tap RESET, release BOOT, and list ports again. Native USB
+CDC handles the existing telemetry and all serial commands. Buttons and touch
+input do not change speed or PID settings; speed still comes from the pot.
+
+### Screen contents
+
+The landscape dashboard is **320×170**:
+
+- **Header:** `WAIT_ZERO`, `READY_IDLE`, `RUNNING`, `NO_FEEDBACK`,
+  `TUNE_ARMED`, or `AUTOTUNE`, with state-dependent color.
+- **SET RPM:** potentiometer-requested output-shaft speed during normal
+  operation; during active autotune it shows the fixed tuning target.
+- **ACT RPM:** filtered measured gearbox output speed.
+- **Kp / Ki / Kd:** the currently active coefficients, not an unapplied
+  autotune candidate. `p`, `r`, and `d` changes appear on the next screen update.
+  Screen coefficients use three significant digits; `v` reports more precision
+  over Serial.
+- **PID target / PWM:** the ramped target actually used by the regulator (or
+  the fixed target during tuning), and raw PWM command 0–255.
+- **Live graph:** green actual RPM and yellow active PID-target RPM over the
+  last **12 seconds**. New data enters at the right; older data scrolls left.
+  This plots the active/ramped target rather than the pre-ramp SET value.
+- **Footer:** the latest boot, command, tuning, storage, or fault message.
+  It stays visible after Serial sends the message and is replaced by the next
+  message. Two lines are shown; long messages end in `...`. Serial retains the
+  full line.
+
+The vertical graph scale is fixed from `-0.1 × kMaxOutputRpm` to
+`1.2 × kMaxOutputRpm` (initially −6 to 72 output RPM). Out-of-range traces are
+clipped to the graph, **not used to clamp motor control**; numeric RPM still
+shows the actual reading. The graph is sampled at up to 10 Hz with a bounded
+121-sample ring. Timestamps determine horizontal position, so dropped frames
+do not falsely compress the time axis. Gaps may be connected by line segments;
+this is an operator trend, not a high-rate oscilloscope or safety monitor.
+
+### Timing and panel variants
+
+The 50 Hz motor loop remains on core 1. Display initialization, including any
+panel delays, happens with STBY low before control starts. Runtime rendering
+and LCD writes run in a dedicated core-0 task. The controller publishes
+copy-only snapshots through a one-slot overwrite queue at up to 10 Hz and
+never waits for screen rendering. Slower drawing drops intermediate snapshots.
+EEPROM flash operations can still pause both cores briefly while stopped;
+this is best-effort scheduling, not a hard real-time guarantee.
+
+A 16-bit offscreen sprite (about 106 KiB, using PSRAM when available) reduces
+redraw flicker. Allocation/queue/task startup failures report `LCD unavailable`
+on Serial; the existing controller and zero-pot interlocks continue to work
+using Serial for status. The TFT API cannot reliably detect an electrically
+disconnected or failed panel.
+
+`kDisplayUseVendorInit = true` in `include/Config.h` applies LilyGO's newer
+`LCD_MODULE_CMD_1` ST7789 initialization sequence. For an older panel that
+needs the original setup-206 initialization, set it false and rebuild. If the
+screen is blank or colors are wrong, verify the exact board/panel revision,
+power GPIO15, backlight GPIO38, and reserved-pin wiring before enabling motor
+power. TFT setup changes must match the physical panel.
+
+Recheck calibration and validate PID behavior on the new board. The screen can
+freeze or show stale values during a fault/hang; it does not replace current
+limiting or the motor-power cutoff.
 
 ## Operation and commissioning
 
@@ -617,13 +749,23 @@ a different compiler if needed.
   and initialization/commit failure behavior.
 - `test_status_led.cpp`: status colors, blink boundaries/rates, brightness,
   timer extremes, and suppression of redundant LED writes.
+- `test_dashboard.cpp`: history wrap/duplicate timestamps, 12-second window,
+  coordinate clipping and extreme inputs, numeric/PID/status fields, messages,
+  and distinct actual/target traces.
+- `test_pinmap.cpp`: both boards' motor-pin uniqueness and LilyGO LCD/reserved
+  pin separation.
+- `test_display_worker.cpp`: actual LCD worker code with fake TFT/FreeRTOS;
+  sprite/queue/task failure handling, core-0 task selection, one-slot overwrite
+  behavior, and rendering the newest snapshot rather than a stale backlog.
 - `test_firmware.cpp`: actual firmware compiled against minimal Arduino fakes;
   verifies arm/enable, zero/serial abort, rearming, armed timeout, no-feedback
   and speed/encoder faults, successful stop, stopped-only gain application,
   control progress under serial backpressure, stopped-only EEPROM commands,
   boot fallback/loading, saved versus temporary defaults, storage failures,
-  and onboard RGB state-to-output integration.
+  and onboard RGB state-to-output integration. It also runs with the LilyGO
+  configuration to verify RGB suppression, screen snapshots, message retention,
+  display update-rate limits, and operation when display initialization fails.
 
 These tests do not validate electrical wiring, real interrupt timing, actual
-ADC/USB/UART/flash/RMT behavior, LED wiring, motor current, or physical closed-loop
+ADC/USB/UART/flash/RMT/LCD behavior, LED wiring, motor current, or physical closed-loop
 stability. Bench validation is required before relying on autotuned gains.

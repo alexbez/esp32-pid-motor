@@ -1,13 +1,18 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <driver/gpio.h>
+#if !defined(MOTOR_TDISPLAY_S3)
 #include <esp32-hal-rgb-led.h>
+#endif
 
 #include "Config.h"
 #include "Pid.h"
 #include "PidStore.h"
 #include "RelayTuner.h"
 #include "StatusLed.h"
+#if defined(MOTOR_TDISPLAY_S3)
+#include "TDisplayDashboard.h"
+#endif
 
 namespace {
 portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
@@ -39,6 +44,12 @@ using GainStore = PidStore<EEPROMClass>;
 GainStore gainStore(pidEeprom);
 RelayTuner tuner;
 char pendingMessage[128]{};
+char latestStatusMessage[128]{};
+#if defined(MOTOR_TDISPLAY_S3)
+bool dashboardReady = false;
+bool dashboardPublished = false;
+uint32_t lastDashboardMs = 0;
+#endif
 uint32_t tuneArmedMs = 0;
 uint32_t tuneEncoderErrors = 0;
 bool tuneSawZero = false;
@@ -59,12 +70,38 @@ float measuredRpm = 0.0f;
 int duty = 0;
 
 void updateStatusLed(uint32_t nowMs) {
+#if defined(MOTOR_TDISPLAY_S3)
+  (void)nowMs;  // GPIO38 is the LCD backlight; never emit RGB data on this target.
+#else
   if (!config::kStatusLedEnabled) return;
   statusLed.update(state, duty > 0, nowMs, config::kStatusLedBrightness,
                    [](RgbColor color) {
                      // One short blocking RMT frame, only when the color changes.
                      neopixelWrite(config::kStatusLedPin, color.red, color.green, color.blue);
                    });
+#endif
+}
+
+void publishDashboard(uint32_t nowMs) {
+#if defined(MOTOR_TDISPLAY_S3)
+  if (!dashboardReady ||
+      (dashboardPublished && nowMs - lastDashboardMs < config::kDisplayPeriodMs)) return;
+  DashboardSnapshot data;
+  data.nowMs = nowMs;
+  data.state = state;
+  data.gains = pid.tunings();
+  data.commandRpm = state == State::Autotune ? setpointRpm : requestedRpm;
+  data.targetRpm = setpointRpm;
+  data.actualRpm = measuredRpm;
+  data.maxRpm = config::kMaxOutputRpm;
+  data.pwm = duty;
+  snprintf(data.message, sizeof(data.message), "%s", latestStatusMessage);
+  publishTDisplayDashboard(data);  // Depth-one overwrite; never wait for rendering.
+  dashboardPublished = true;
+  lastDashboardMs = nowMs;
+#else
+  (void)nowMs;
+#endif
 }
 
 void stopMotor() {
@@ -94,14 +131,24 @@ const char* stateName() {
   return "UNKNOWN";
 }
 
+void rememberStatusMessage(const char* message) {
+  snprintf(latestStatusMessage, sizeof(latestStatusMessage), "%s", message);
+  const size_t length = strlen(latestStatusMessage);
+  if (length && latestStatusMessage[length - 1] == '\n') {
+    latestStatusMessage[length - 1] = '\0';
+  }
+}
+
 void queueMessage(const char* message) {
   snprintf(pendingMessage, sizeof(pendingMessage), "# %s\n", message);
+  rememberStatusMessage(pendingMessage);
 }
 
 void reportActiveGains(const char* label) {
   const auto gains = pid.tunings();
   snprintf(pendingMessage, sizeof(pendingMessage), "# %s Kp=%.6g Ki=%.6g Kd=%.6g\n",
            label, gains.kp, gains.ki, gains.kd);
+  rememberStatusMessage(pendingMessage);
 }
 
 const char* loadBootGains() {
@@ -119,12 +166,14 @@ void reportGains() {
   if (tuner.status() != RelayTuner::Status::Success) {
     snprintf(pendingMessage, sizeof(pendingMessage), "# tune_result=%s; no candidate gains\n",
              tuner.reason());
+    rememberStatusMessage(pendingMessage);
     return;
   }
   const auto& gains = tuner.gains();
   snprintf(pendingMessage, sizeof(pendingMessage),
            "# candidate Kp=%.6g Ki=%.6g Kd=%.6g Ku=%.6g Tu_s=%.6g; p=apply_RAM\n",
            gains.kp, gains.ki, gains.kd, gains.ku, gains.periodS);
+  rememberStatusMessage(pendingMessage);
 }
 
 void endTuning(const char* reason) {
@@ -384,6 +433,10 @@ void setup() {
 
   // Storage initialization/loading happens with STBY low, before encoder interrupts.
   const char* bootGainMessage = loadBootGains();
+  rememberStatusMessage(bootGainMessage);
+#if defined(MOTOR_TDISPLAY_S3)
+  dashboardReady = beginTDisplayDashboard();  // Startup delays happen while stopped.
+#endif
 
   pinMode(config::kPotPin, INPUT);
   analogReadResolution(12);
@@ -402,6 +455,10 @@ void setup() {
   Serial.println("# Output-shaft RPM; turn potentiometer to zero to arm.");
   Serial.println("# ?=commands; s=save EEPROM; r=load EEPROM; d=defaults; v=active gains");
   Serial.println("ms,state,pot,requested_rpm,setpoint_rpm,raw_rpm,rpm,pwm,encoder_errors");
+#if defined(MOTOR_TDISPLAY_S3)
+  if (!dashboardReady) queueMessage("LCD unavailable; controller active, use Serial status");
+#endif
+  publishDashboard(millis());
   lastControlUs = micros();
 }
 
@@ -415,6 +472,7 @@ void loop() {
   }
   serialCommands(nowMs);
   updateStatusLed(nowMs);
+  publishDashboard(millis());
   if (pendingMessage[0]) {
     const size_t length = strlen(pendingMessage);
     if (Serial.availableForWrite() >= static_cast<int>(length)) {
