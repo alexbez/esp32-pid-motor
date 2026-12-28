@@ -157,15 +157,82 @@ void testStatusIndication() {
 #endif
 }
 
+void testBootDefaultPersistence() {
+  pidEeprom.erase();
+  pidEeprom.onCommit = []() {
+    assertStopped();
+    assert(state == State::WaitZero);
+  };
+  resetFirmware(false);
+  assert(Serial.output.find("Config.h defaults saved") != std::string::npos);
+  assert(std::strstr(latestStatusMessage, "Config.h defaults saved"));
+  assert(pidEeprom.commits == 1);
+  assertStopped();
+  Pid::Tunings stored{};
+  assert(gainStore.load(stored) == GainStore::Result::Ok);
+  assert(stored.kp == config::kKp && stored.ki == config::kKi && stored.kd == config::kKd);
+  resetFirmware(false);
+  assert(Serial.output.find("loaded from EEPROM") != std::string::npos);
+  assert(pidEeprom.commits == 1);  // No rewrite on a valid subsequent boot.
+
+  // Repair malformed records once, regardless of whether the CRC itself is valid.
+  for (int fault = 0; fault < 3; ++fault) {
+    GainStore::Record broken{};
+    pidEeprom.get(0, broken);
+    if (fault == 0) {
+      broken.crc ^= 1;
+    } else {
+      if (fault == 1) broken.version = 99;
+      if (fault == 2) broken.gains.kp = NAN;
+      broken.crc = GainStore::checksum(broken);
+    }
+    std::memcpy(pidEeprom.flash.data(), &broken, sizeof(broken));
+    const unsigned before = pidEeprom.commits;
+    resetFirmware(false);
+    assert(pidEeprom.commits == before + 1);
+    assertGains(config::kKp, config::kKi, config::kKd);
+    assert(gainStore.load(stored) == GainStore::Result::Ok);
+    resetFirmware(false);
+    assert(pidEeprom.commits == before + 1);
+  }
+
+  pidEeprom.erase();
+  pidEeprom.beginOk = false;
+  resetFirmware(false);
+  assert(Serial.output.find("EEPROM unavailable") != std::string::npos);
+  assert(pidEeprom.commits == 0);  // An unopened backend cannot be written.
+  assertGains(config::kKp, config::kKi, config::kKd);
+  assertStopped();
+
+  pidEeprom.erase();
+  pidEeprom.commitOk = false;
+  pidEeprom.onCommit = []() { assertStopped(); };
+  resetFirmware(false);
+  assert(Serial.output.find("default save failed") != std::string::npos);
+  assert(pidEeprom.commits == 1);
+  assert(gainStore.load(stored) == GainStore::Result::Unavailable);
+  assertGains(config::kKp, config::kKi, config::kKd);
+  ready();
+  assert(pidEeprom.commits == 1);  // Never retry flash writes in the control loop.
+  pidEeprom.commitOk = true;
+  resetFirmware(false);
+  assert(Serial.output.find("Config.h defaults saved") != std::string::npos);
+  assert(pidEeprom.commits == 2);
+  resetFirmware(false);
+  assert(pidEeprom.commits == 2);
+}
+
 void testPersistenceCommands() {
   resetFirmware();
   assert(Serial.output.find("EEPROM empty/invalid") != std::string::npos);
+  const unsigned bootCommits = pidEeprom.commits;
+  assert(bootCommits == 1);  // First boot initializes the previously empty record.
   send('s');
   assert(std::strstr(pendingMessage, "rejected"));
-  assert(pidEeprom.commits == 0);
+  assert(pidEeprom.commits == bootCommits);
   ready();
   send('r');
-  assert(std::strstr(pendingMessage, "empty/invalid"));
+  assert(std::strstr(pendingMessage, "loaded/applied"));
   assertGains(config::kKp, config::kKi, config::kKd);
 
   ready();
@@ -180,11 +247,11 @@ void testPersistenceCommands() {
   assert(std::strstr(pendingMessage, "EEPROM saved"));
   assert(state == State::WaitZero);
   assertStopped();
-  assert(pidEeprom.commits == 1);
+  assert(pidEeprom.commits == bootCommits + 1);
   ready();
   send('s');
   assert(std::strstr(pendingMessage, "no write"));
-  assert(pidEeprom.commits == 1);
+  assert(pidEeprom.commits == bootCommits + 1);
   resetFirmware(false);  // Preserve simulated flash across restart.
   assert(Serial.output.find("loaded from EEPROM") != std::string::npos);
   assert(state == State::WaitZero);
@@ -195,7 +262,7 @@ void testPersistenceCommands() {
   send('d');
   assert(std::strstr(pendingMessage, "defaults active"));
   assertGains(config::kKp, config::kKi, config::kKd);
-  assert(pidEeprom.commits == 1);  // Defaults are not implicitly saved.
+  assert(pidEeprom.commits == bootCommits + 1);  // Command d is still RAM-only.
   ready();
   send('r');
   assert(std::strstr(pendingMessage, "loaded/applied"));
@@ -209,7 +276,7 @@ void testPersistenceCommands() {
     send(command);
     assert(std::strstr(pendingMessage, "rejected"));
     assertGains(runningGains.kp, runningGains.ki, runningGains.kd);
-    assert(pidEeprom.commits == 1);
+    assert(pidEeprom.commits == bootCommits + 1);
   }
   ready();
   tick(10);  // Zero command, but feedback still indicates shaft motion.
@@ -349,6 +416,7 @@ int main() {
   assert(state == State::WaitZero);
   assertStopped();
   testPersistenceCommands();
+  testBootDefaultPersistence();
   testStatusIndication();
   std::puts("Firmware interlock tests passed");
 }

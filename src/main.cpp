@@ -156,7 +156,12 @@ const char* loadBootGains() {
   if (!gainStore.begin()) return "# EEPROM unavailable; using Config.h defaults";
   Pid::Tunings saved{};
   if (gainStore.load(saved) != GainStore::Result::Ok) {
-    return "# EEPROM empty/invalid; using Config.h defaults";
+    // Startup runs with STBY low. Initialize an unusable record once, not every loop.
+    const auto result = gainStore.save(pid.tunings());
+    if (result == GainStore::Result::Ok || result == GainStore::Result::Unchanged) {
+      return "# EEPROM empty/invalid; Config.h defaults saved";
+    }
+    return "# EEPROM empty/invalid; default save failed; using defaults in RAM";
   }
   pid.setTunings(saved.kp, saved.ki, saved.kd);
   return "# PID gains loaded from EEPROM";

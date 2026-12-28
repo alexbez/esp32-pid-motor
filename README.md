@@ -732,10 +732,18 @@ will be rejected while the controller is still in `WAIT_ZERO`.
 At every boot, the driver is disabled before storage is initialized:
 
 1. A valid saved record is loaded and its gains become active.
-2. Empty, incompatible, or corrupt storage falls back to compiled defaults.
-   A storage initialization failure also uses defaults and reports EEPROM
-   unavailable. These are fallback coefficients, not guaranteed-safe tuning.
-3. The normal `WAIT_ZERO` startup interlock still applies; loading gains
+2. An empty, incompatible, or corrupt record uses the compiled `Config.h`
+   defaults **and automatically saves them to EEPROM once during startup**.
+   Records with a mismatched version, invalid CRC, or invalid gains are repaired.
+   A successful repair reports `EEPROM empty/invalid; Config.h defaults saved`
+   on Serial and in the LilyGO message footer. The next boot loads that record
+   normally; valid stored gains are never overwritten or rewritten at boot.
+3. If EEPROM initialization fails, the controller uses defaults in RAM and
+   reports `EEPROM unavailable`; an unopened backend cannot be written. If
+   saving the default record fails, it reports `default save failed` and still
+   uses defaults in RAM. There is no write-retry loop; repair can be retried on
+   the next reset. These are fallback coefficients, not guaranteed-safe tuning.
+4. The normal `WAIT_ZERO` startup interlock still applies; loading gains
    never bypasses it. Use `v` to inspect the active values.
 
 The stored 24-byte record includes a magic value, format version, three 32-bit
@@ -746,17 +754,21 @@ your motor. Only the gains are saved, not encoder calibration, pins, speed
 limits, relay settings, PID history, or candidate identification results.
 
 Saving unchanged data skips the flash commit. Flash has finite endurance:
-save only after deliberate tuning changes, not periodically. EEPROM commits
-can block, so storage commands are restricted to the stopped state with STBY
-low. Keep power stable until the save response appears.
+save only after deliberate tuning changes, not periodically. Apart from the
+one-time boot initialization/repair described above, saves are explicit.
+EEPROM commits can block, so storage commands are restricted to the stopped
+state and boot repair runs before control starts, always with STBY low.
+Keep power stable until the save response appears.
 
-If `r` encounters an invalid record, active gains remain unchanged; it does not
-silently apply defaults. Use `d` if that is what you want. A failed save leaves
-active gains unchanged and disables further storage access until reboot, so
+The explicit `r` command remains read/apply-only: if it encounters an invalid
+record, active gains remain unchanged and it does not write defaults. Use
+`d`, wait for `READY`, then `s` to repair manually, or reboot for automatic
+repair. A failed save leaves active gains unchanged and disables further storage
+access until reboot, so
 an unsaved RAM buffer cannot be mistaken for a successful persistent save.
 After a write/power failure, reboot and inspect the startup message and `v`;
 do not assume the previous or new record necessarily survived. Invalid data
-will fall back to defaults.
+will fall back to defaults and trigger a boot-time attempt to save them again.
 
 Normal firmware uploads usually preserve NVS; a full flash erase, changed
 partition layout, or incompatible record version may invalidate saved values.
@@ -819,7 +831,8 @@ a different compiler if needed.
   verifies arm/enable, zero/serial abort, rearming, armed timeout, no-feedback
   and speed/encoder faults, successful stop, stopped-only gain application,
   control progress under serial backpressure, stopped-only EEPROM commands,
-  boot fallback/loading, saved versus temporary defaults, storage failures,
+  boot fallback/loading, automatic default persistence and corrupt-record repair,
+  no repeated boot writes, saved versus temporary defaults, storage failures,
   and onboard RGB state-to-output integration. It also runs with the LilyGO
   configuration to verify RGB suppression, screen snapshots, message retention,
   display update-rate limits, and operation when display initialization fails.
