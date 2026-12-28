@@ -46,6 +46,15 @@ constexpr float kNoFeedbackMinSetpointRpm = 5.0f;
 constexpr float kNoFeedbackMinMeasuredRpm = 1.0f;
 constexpr uint32_t kNoFeedbackTimeoutMs = 3000;
 
+// Relay autotune: these PWM levels must bracket the target speed for YOUR load.
+constexpr float kTuneTargetRpm = 20.0f;
+constexpr float kTuneBiasPwm = 100.0f;
+constexpr float kTuneStepPwm = 30.0f;  // Outputs 70 / 130, never negative.
+constexpr float kTuneHysteresisRpm = 1.0f;
+constexpr float kTuneMaxRpm = 40.0f;  // Additional abort ceiling, not a speed guarantee.
+constexpr float kTuneTimeoutS = 60.0f;
+constexpr uint32_t kTuneArmTimeoutMs = 30000;
+
 static_assert(kEncoderSign == 1 || kEncoderSign == -1, "Encoder sign must be +/-1");
 static_assert(kCountsPerOutputRev > 0, "Encoder resolution must be positive");
 static_assert(kMaxOutputRpm > 0, "Maximum RPM must be positive");

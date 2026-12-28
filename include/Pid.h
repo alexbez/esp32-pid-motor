@@ -4,8 +4,28 @@
 
 class Pid {
  public:
+  struct Tunings {
+    float kp;
+    float ki;
+    float kd;
+  };
+
   Pid(float kp, float ki, float kd, float minimum, float maximum)
       : kp_(kp), ki_(ki), kd_(kd), minimum_(minimum), maximum_(maximum) {}
+
+  Tunings tunings() const { return {kp_, ki_, kd_}; }
+
+  bool setTunings(float kp, float ki, float kd) {
+    if (!std::isfinite(kp) || !std::isfinite(ki) || !std::isfinite(kd) ||
+        kp < 0.0f || ki < 0.0f || kd < 0.0f) {
+      return false;
+    }
+    kp_ = kp;
+    ki_ = ki;
+    kd_ = kd;
+    reset();
+    return true;
+  }
 
   void reset() {
     integral_ = 0.0f;

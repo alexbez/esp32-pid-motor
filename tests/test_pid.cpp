@@ -33,5 +33,15 @@ int main() {
   assert(integral.update(1, 0, -1) == 0);
   assert(integral.update(1, NAN, 0.02f) == 0);
   assert(integral.update(1, 0, INFINITY) == 0);
+  assert(integral.setTunings(2, 0, 0));
+  assert(integral.update(10, 0, 0.02f) == 20);
+  assert(!integral.setTunings(-1, 0, 0));
+  assert(!integral.setTunings(1, NAN, 0));
+  assert(!integral.setTunings(1, 0, INFINITY));
+  assert(integral.update(10, 0, 0.02f) == 20);  // Invalid gains preserve tuning.
+  assert(integral.setTunings(0, 1, 0));
+  integral.update(10, 0, 1);
+  assert(integral.setTunings(0, 1, 0));
+  assert(integral.update(0, 0, 0.02f) == 0);  // Applying gains resets integral.
   std::puts("PID tests passed");
 }

@@ -1,8 +1,11 @@
 #include <Arduino.h>
+#include <EEPROM.h>
 #include <driver/gpio.h>
 
 #include "Config.h"
 #include "Pid.h"
+#include "PidStore.h"
+#include "RelayTuner.h"
 
 namespace {
 portMUX_TYPE encoderMux = portMUX_INITIALIZER_UNLOCKED;
@@ -26,9 +29,17 @@ void IRAM_ATTR encoderChanged() {
   portEXIT_CRITICAL_ISR(&encoderMux);
 }
 
-enum class State { WaitZero, Ready, NoFeedback };
+enum class State { WaitZero, Ready, NoFeedback, TuneArmed, Autotune };
 State state = State::WaitZero;
 Pid pid(config::kKp, config::kKi, config::kKd, 0.0f, config::kMaxDuty);
+EEPROMClass pidEeprom("motor_pid");
+using GainStore = PidStore<EEPROMClass>;
+GainStore gainStore(pidEeprom);
+RelayTuner tuner;
+char pendingMessage[128]{};
+uint32_t tuneArmedMs = 0;
+uint32_t tuneEncoderErrors = 0;
+bool tuneSawZero = false;
 uint32_t lastControlUs = 0;
 uint32_t lastTelemetryMs = 0;
 uint32_t lastEncoderCount = 0;
@@ -38,6 +49,7 @@ uint32_t noFeedbackSinceMs = 0;
 bool zeroTiming = false;
 bool noFeedbackTiming = false;
 float potFraction = 0.0f;
+float rawPotFraction = 0.0f;
 float requestedRpm = 0.0f;
 float setpointRpm = 0.0f;
 float rawRpm = 0.0f;
@@ -65,8 +77,151 @@ const char* stateName() {
     case State::WaitZero: return "WAIT_ZERO";
     case State::Ready: return "READY";
     case State::NoFeedback: return "NO_FEEDBACK";
+    case State::TuneArmed: return "TUNE_ARMED";
+    case State::Autotune: return "AUTOTUNE";
   }
   return "UNKNOWN";
+}
+
+void queueMessage(const char* message) {
+  snprintf(pendingMessage, sizeof(pendingMessage), "# %s\n", message);
+}
+
+void reportActiveGains(const char* label) {
+  const auto gains = pid.tunings();
+  snprintf(pendingMessage, sizeof(pendingMessage), "# %s Kp=%.6g Ki=%.6g Kd=%.6g\n",
+           label, gains.kp, gains.ki, gains.kd);
+}
+
+const char* loadBootGains() {
+  pid.setTunings(config::kKp, config::kKi, config::kKd);
+  if (!gainStore.begin()) return "# EEPROM unavailable; using Config.h defaults";
+  Pid::Tunings saved{};
+  if (gainStore.load(saved) != GainStore::Result::Ok) {
+    return "# EEPROM empty/invalid; using Config.h defaults";
+  }
+  pid.setTunings(saved.kp, saved.ki, saved.kd);
+  return "# PID gains loaded from EEPROM";
+}
+
+void reportGains() {
+  if (tuner.status() != RelayTuner::Status::Success) {
+    snprintf(pendingMessage, sizeof(pendingMessage), "# tune_result=%s; no candidate gains\n",
+             tuner.reason());
+    return;
+  }
+  const auto& gains = tuner.gains();
+  snprintf(pendingMessage, sizeof(pendingMessage),
+           "# candidate Kp=%.6g Ki=%.6g Kd=%.6g Ku=%.6g Tu_s=%.6g; p=apply_RAM\n",
+           gains.kp, gains.ki, gains.kd, gains.ku, gains.periodS);
+}
+
+void endTuning(const char* reason) {
+  tuner.abort();  // Successful results remain available.
+  stopMotor();
+  state = State::WaitZero;
+  zeroTiming = false;
+  queueMessage(reason);
+}
+
+bool potAtZero() {
+  return rawPotFraction <= config::kPotZeroThreshold &&
+         potFraction <= config::kPotZeroThreshold;
+}
+
+bool stoppedForCommand() {
+  return state == State::Ready && potAtZero() && duty == 0 &&
+         fabsf(measuredRpm) < 1.0f && fabsf(rawRpm) < 1.0f;
+}
+
+void serialCommands(uint32_t nowMs) {
+  // Bounded work per loop; commands are single characters, CR/LF are ignored.
+  if (!Serial.available()) return;
+  const char command = static_cast<char>(Serial.read());
+  switch (command) {
+    case 't':
+      if (!stoppedForCommand()) {
+        queueMessage("t rejected: need READY, pot zero, and stopped shaft");
+        break;
+      }
+      tuner = RelayTuner();  // Invalidate any earlier candidate before a new run.
+      stopMotor();
+      state = State::TuneArmed;
+      tuneArmedMs = nowMs;
+      tuneSawZero = false;
+      queueMessage("TUNE_ARMED: keep zero briefly, then raise pot above 5%; a=abort");
+      break;
+    case 'a':
+      // Also stops ordinary PID operation; raising the pot cannot instantly restart.
+      endTuning("aborted/stopped; return pot to zero to rearm");
+      break;
+    case 'g':
+      reportGains();
+      break;
+    case 'p':
+      if (!stoppedForCommand() || tuner.status() != RelayTuner::Status::Success) {
+        queueMessage("p rejected: need successful candidate, READY, pot zero, stopped shaft");
+        break;
+      }
+      if (pid.setTunings(tuner.gains().kp, tuner.gains().ki, tuner.gains().kd)) {
+        queueMessage("candidate gains applied in RAM; s=save EEPROM, v=active gains");
+      }
+      break;
+    case 'v':
+      reportActiveGains("active");
+      break;
+    case 's':
+    case 'r':
+    case 'd': {
+      if (!stoppedForCommand()) {
+        queueMessage("s/r/d rejected: need READY, pot zero, and stopped shaft");
+        break;
+      }
+      // Flash access may block. Never do it while driving, or resume on a high pot.
+      stopMotor();
+      state = State::WaitZero;
+      zeroTiming = false;
+      if (command == 'd') {
+        pid.setTunings(config::kKp, config::kKi, config::kKd);
+        reportActiveGains("Config.h defaults active (RAM only); s=save;");
+      } else if (command == 'r') {
+        Pid::Tunings saved{};
+        const auto result = gainStore.load(saved);
+        if (result == GainStore::Result::Ok) {
+          pid.setTunings(saved.kp, saved.ki, saved.kd);
+          reportActiveGains("EEPROM loaded/applied;");
+        } else {
+          queueMessage(result == GainStore::Result::Unavailable
+                           ? "EEPROM unavailable; active gains unchanged; reboot to retry"
+                           : "EEPROM empty/invalid; active gains unchanged");
+        }
+      } else {
+        const auto result = gainStore.save(pid.tunings());
+        if (result == GainStore::Result::Ok || result == GainStore::Result::Unchanged) {
+          reportActiveGains(result == GainStore::Result::Ok
+                                ? "EEPROM saved;"
+                                : "EEPROM unchanged (no write);");
+        } else {
+          queueMessage(result == GainStore::Result::WriteFailed
+                           ? "EEPROM commit failed; active gains unchanged; reboot to retry"
+                           : result == GainStore::Result::Unavailable
+                                 ? "EEPROM unavailable; active gains unchanged; reboot to retry"
+                                 : "invalid active gains; EEPROM not written");
+        }
+      }
+      break;
+    }
+    case '?':
+      queueMessage("t=arm,a=stop,g=candidate,p=apply_RAM,v=active,s=save_EEPROM,r=load,d=defaults");
+      break;
+    case '\r':
+    case '\n':
+    case ' ':
+      break;
+    default:
+      queueMessage("unknown command; ?=help");
+      break;
+  }
 }
 
 void control(uint32_t nowMs, float dt) {
@@ -83,18 +238,40 @@ void control(uint32_t nowMs, float dt) {
   measuredRpm += dt / (config::kSpeedFilterTimeConstantS + dt) *
                  (rawRpm - measuredRpm);
 
-  const float rawPot = analogRead(config::kPotPin) / 4095.0f;
+  rawPotFraction = analogRead(config::kPotPin) / 4095.0f;
   potFraction += dt / (config::kPotFilterTimeConstantS + dt) *
-                 (rawPot - potFraction);
+                 (rawPotFraction - potFraction);
   // A raw zero reading bypasses the filter for a prompt software stop.
-  const bool atZero = rawPot <= config::kPotZeroThreshold &&
-                      potFraction <= config::kPotZeroThreshold;
+  const bool atZero = potAtZero();
   requestedRpm = potFraction <= config::kPotZeroThreshold
                      ? 0.0f
                      : (potFraction - config::kPotZeroThreshold) /
                            (1.0f - config::kPotZeroThreshold) * config::kMaxOutputRpm;
 
-  if (state != State::Ready) {
+  if (state == State::TuneArmed) {
+    stopMotor();
+    if (nowMs - tuneArmedMs >= config::kTuneArmTimeoutMs) {
+      endTuning("tune arm timeout; return pot to zero");
+    } else if (atZero) {
+      tuneSawZero = true;
+    } else if (tuneSawZero && rawPotFraction > config::kPotZeroThreshold + 0.02f &&
+               potFraction > config::kPotZeroThreshold + 0.02f) {
+      const float speedLimit = fminf(config::kTuneMaxRpm, config::kMaxOutputRpm);
+      const RelayTuner::Settings settings{
+          config::kTuneTargetRpm, config::kTuneBiasPwm, config::kTuneStepPwm,
+          config::kTuneHysteresisRpm, speedLimit, config::kTuneTimeoutS};
+      if (!tuner.start(settings)) {
+        endTuning("tune invalid_settings; check Config.h");
+      } else {
+        state = State::Autotune;
+        tuneEncoderErrors = encoderErrors;
+        queueMessage("AUTOTUNE at fixed Config.h target; zero pot or a aborts");
+      }
+    }
+    return;
+  }
+
+  if (state != State::Ready && state != State::Autotune) {
     stopMotor();
     if (atZero) {
       if (!zeroTiming) {
@@ -111,18 +288,40 @@ void control(uint32_t nowMs, float dt) {
     return;
   }
 
-  if (rawPot <= config::kPotZeroThreshold || requestedRpm <= 0.0f) {
+  if (rawPotFraction <= config::kPotZeroThreshold || requestedRpm <= 0.0f) {
+    if (state == State::Autotune) {
+      endTuning("tune aborted by zero pot");
+      return;
+    }
     stopMotor();
     return;
   }
-  const float maxStep = config::kSetpointRampRpmPerS * dt;
-  setpointRpm += constrain(requestedRpm - setpointRpm, -maxStep, maxStep);
-  duty = static_cast<int>(lroundf(pid.update(setpointRpm, measuredRpm, dt)));
+  if (state == State::Autotune) {
+    const float speedLimit = fminf(config::kTuneMaxRpm, config::kMaxOutputRpm);
+    if (rawRpm > speedLimit || rawRpm < -1.0f || encoderErrors != tuneEncoderErrors) {
+      endTuning("tune aborted: raw speed limit, reversed encoder, or encoder errors");
+      return;
+    }
+    setpointRpm = config::kTuneTargetRpm;
+    duty = static_cast<int>(lroundf(tuner.update(measuredRpm, dt)));
+    if (tuner.status() == RelayTuner::Status::Success) {
+      endTuning("tune success; return pot to zero, g=report gains, p=apply_RAM");
+      return;
+    }
+    if (tuner.status() != RelayTuner::Status::Running) {
+      endTuning(tuner.reason());
+      return;
+    }
+  } else {
+    const float maxStep = config::kSetpointRampRpmPerS * dt;
+    setpointRpm += constrain(requestedRpm - setpointRpm, -maxStep, maxStep);
+    duty = static_cast<int>(lroundf(pid.update(setpointRpm, measuredRpm, dt)));
+  }
 
   // Negative feedback also trips: check encoder polarity during commissioning.
   const bool missingFeedback =
-      duty >= config::kNoFeedbackMinDuty &&
-      setpointRpm >= config::kNoFeedbackMinSetpointRpm &&
+      (state == State::Autotune ? duty > 0 : duty >= config::kNoFeedbackMinDuty) &&
+      (state == State::Autotune || setpointRpm >= config::kNoFeedbackMinSetpointRpm) &&
       measuredRpm < config::kNoFeedbackMinMeasuredRpm;
   if (missingFeedback) {
     if (!noFeedbackTiming) {
@@ -130,9 +329,11 @@ void control(uint32_t nowMs, float dt) {
       noFeedbackTiming = true;
     }
     if (nowMs - noFeedbackSinceMs >= config::kNoFeedbackTimeoutMs) {
+      tuner.abort();
       state = State::NoFeedback;
       zeroTiming = false;
       stopMotor();
+      queueMessage("NO_FEEDBACK; check wiring/load, then return pot to zero");
       return;
     }
   } else {
@@ -142,6 +343,7 @@ void control(uint32_t nowMs, float dt) {
 }
 
 void telemetry(uint32_t nowMs) {
+  if (pendingMessage[0]) return;
   char line[128];
   const int length = snprintf(
       line, sizeof(line), "%lu,%s,%.3f,%.2f,%.2f,%.2f,%.2f,%d,%lu\n",
@@ -168,10 +370,13 @@ void setup() {
   ledcAttachPin(config::kPwmPin, config::kPwmChannel);
   stopMotor();
 
+  // Storage initialization/loading happens with STBY low, before encoder interrupts.
+  const char* bootGainMessage = loadBootGains();
+
   pinMode(config::kPotPin, INPUT);
   analogReadResolution(12);
   analogSetPinAttenuation(config::kPotPin, ADC_11db);
-  potFraction = analogRead(config::kPotPin) / 4095.0f;
+  rawPotFraction = potFraction = analogRead(config::kPotPin) / 4095.0f;
 
   pinMode(config::kEncoderAPin, INPUT_PULLUP);
   pinMode(config::kEncoderBPin, INPUT_PULLUP);
@@ -181,7 +386,9 @@ void setup() {
   attachInterrupt(digitalPinToInterrupt(config::kEncoderBPin), encoderChanged, CHANGE);
 
   Serial.begin(115200);
+  Serial.println(bootGainMessage);
   Serial.println("# Output-shaft RPM; turn potentiometer to zero to arm.");
+  Serial.println("# ?=commands; s=save EEPROM; r=load EEPROM; d=defaults; v=active gains");
   Serial.println("ms,state,pot,requested_rpm,setpoint_rpm,raw_rpm,rpm,pwm,encoder_errors");
   lastControlUs = micros();
 }
@@ -193,6 +400,14 @@ void loop() {
   if (elapsedUs >= config::kControlPeriodUs) {
     lastControlUs = nowUs;
     control(nowMs, elapsedUs * 1.0e-6f);
+  }
+  serialCommands(nowMs);
+  if (pendingMessage[0]) {
+    const size_t length = strlen(pendingMessage);
+    if (Serial.availableForWrite() >= static_cast<int>(length)) {
+      Serial.write(reinterpret_cast<const uint8_t*>(pendingMessage), length);
+      pendingMessage[0] = '\0';
+    }
   }
   if (nowMs - lastTelemetryMs >= config::kTelemetryPeriodMs) {
     lastTelemetryMs = nowMs;

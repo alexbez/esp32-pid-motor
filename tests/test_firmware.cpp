@@ -1,0 +1,260 @@
+// Include the actual firmware with fake Arduino I/O to exercise its interlocks.
+#include <cassert>
+#include <cstdio>
+#include "Arduino.h"
+#include "../src/main.cpp"
+
+namespace fake {
+int adc = 0;
+int pwm = 0;
+int pins[40]{};
+uint32_t nowMs = 0;
+}
+FakeSerial Serial;
+
+namespace {
+void resetFirmware(bool eraseEeprom = true) {
+  if (eraseEeprom) pidEeprom.erase();
+  fake::adc = fake::pwm = 0;
+  fake::nowMs = 0;
+  for (int& pin : fake::pins) pin = 0;
+  Serial = FakeSerial();
+  state = State::WaitZero;
+  tuner = RelayTuner();
+  pid.setTunings(config::kKp, config::kKi, config::kKd);
+  encoderCount = invalidTransitions = previousEncoderState = 0;
+  lastEncoderCount = encoderErrors = lastControlUs = lastTelemetryMs = 0;
+  zeroSinceMs = noFeedbackSinceMs = tuneArmedMs = tuneEncoderErrors = 0;
+  zeroTiming = noFeedbackTiming = tuneSawZero = false;
+  potFraction = rawPotFraction = requestedRpm = setpointRpm = rawRpm = measuredRpm = 0;
+  pendingMessage[0] = '\0';
+  setup();
+}
+void tick(float rpm = 0) {
+  fake::nowMs += 20;
+  const int32_t delta = static_cast<int32_t>(
+      lroundf(rpm * config::kCountsPerOutputRev * 0.02f / 60));
+  encoderCount += delta;
+  control(fake::nowMs, 0.02f);
+}
+void send(char command) {
+  Serial.input.assign(1, command);
+  serialCommands(fake::nowMs);
+}
+void ready() {
+  fake::adc = 0;
+  for (int i = 0; i < 100; ++i) tick();
+  assert(state == State::Ready);
+}
+void startTune() {
+  ready();
+  send('t');
+  assert(state == State::TuneArmed && fake::pwm == 0);
+  tick();  // Require a fresh zero observation after the serial command.
+  fake::adc = 1000;
+  for (int i = 0; i < 10 && state == State::TuneArmed; ++i) tick();
+  assert(state == State::Autotune);
+}
+void assertStopped() {
+  assert(fake::pwm == 0 && fake::pins[config::kStandbyPin] == LOW);
+}
+
+void assertGains(float kp, float ki, float kd) {
+  const auto gains = pid.tunings();
+  assert(gains.kp == kp && gains.ki == ki && gains.kd == kd);
+}
+
+void testPersistenceCommands() {
+  resetFirmware();
+  assert(Serial.output.find("EEPROM empty/invalid") != std::string::npos);
+  send('s');
+  assert(std::strstr(pendingMessage, "rejected"));
+  assert(pidEeprom.commits == 0);
+  ready();
+  send('r');
+  assert(std::strstr(pendingMessage, "empty/invalid"));
+  assertGains(config::kKp, config::kKi, config::kKd);
+
+  ready();
+  pid.setTunings(2.5f, 1.25f, 0.05f);
+  send('v');
+  assert(std::strstr(pendingMessage, "active Kp=2.5 Ki=1.25 Kd=0.05"));
+  pidEeprom.onCommit = []() {
+    assertStopped();
+    assert(state == State::WaitZero);
+  };
+  send('s');
+  assert(std::strstr(pendingMessage, "EEPROM saved"));
+  assert(state == State::WaitZero);
+  assertStopped();
+  assert(pidEeprom.commits == 1);
+  ready();
+  send('s');
+  assert(std::strstr(pendingMessage, "no write"));
+  assert(pidEeprom.commits == 1);
+  resetFirmware(false);  // Preserve simulated flash across restart.
+  assert(Serial.output.find("loaded from EEPROM") != std::string::npos);
+  assert(state == State::WaitZero);
+  assertStopped();
+  assertGains(2.5f, 1.25f, 0.05f);
+
+  ready();
+  send('d');
+  assert(std::strstr(pendingMessage, "defaults active"));
+  assertGains(config::kKp, config::kKi, config::kKd);
+  assert(pidEeprom.commits == 1);  // Defaults are not implicitly saved.
+  ready();
+  send('r');
+  assert(std::strstr(pendingMessage, "loaded/applied"));
+  assertGains(2.5f, 1.25f, 0.05f);
+
+  ready();
+  fake::adc = 1500;
+  for (int i = 0; i < 10; ++i) tick();
+  const auto runningGains = pid.tunings();
+  for (char command : {'s', 'r', 'd'}) {
+    send(command);
+    assert(std::strstr(pendingMessage, "rejected"));
+    assertGains(runningGains.kp, runningGains.ki, runningGains.kd);
+    assert(pidEeprom.commits == 1);
+  }
+  ready();
+  tick(10);  // Zero command, but feedback still indicates shaft motion.
+  send('r');
+  assert(std::strstr(pendingMessage, "rejected"));
+  ready();
+  send('t');
+  for (char command : {'s', 'r', 'd'}) {
+    send(command);
+    assert(std::strstr(pendingMessage, "rejected"));
+    assert(state == State::TuneArmed);
+  }
+  send('a');
+  startTune();
+  for (char command : {'s', 'r', 'd'}) {
+    send(command);
+    assert(std::strstr(pendingMessage, "rejected"));
+    assert(state == State::Autotune);
+  }
+  send('a');
+
+  ready();
+  pid.setTunings(4, 5, 0.2f);
+  pidEeprom.commitOk = false;
+  send('s');
+  assert(std::strstr(pendingMessage, "commit failed"));
+  assertGains(4, 5, 0.2f);
+  assertStopped();
+  ready();
+  send('r');
+  assert(std::strstr(pendingMessage, "unavailable"));
+  assertGains(4, 5, 0.2f);
+  pidEeprom.commitOk = true;
+  resetFirmware(false);
+  assertGains(2.5f, 1.25f, 0.05f);  // Failed save did not replace durable values.
+
+  ready();
+  send('d');
+  ready();
+  send('s');
+  resetFirmware(false);
+  assertGains(config::kKp, config::kKi, config::kKd);  // Persisted factory defaults.
+
+  pidEeprom.flash[8] ^= 0x01;  // Corrupt the saved Kp without updating CRC.
+  resetFirmware(false);
+  assert(Serial.output.find("empty/invalid") != std::string::npos);
+  assertGains(config::kKp, config::kKi, config::kKd);
+  pidEeprom.beginOk = false;
+  resetFirmware(false);
+  assert(Serial.output.find("EEPROM unavailable") != std::string::npos);
+  ready();
+  send('d');  // Defaults remain usable even when storage initialization fails.
+  assertGains(config::kKp, config::kKi, config::kKd);
+}
+}
+
+int main() {
+  resetFirmware();
+  send('t');
+  assert(state == State::WaitZero);
+  startTune();
+  tick();
+  assert(fake::pwm == 130);
+  fake::adc = 0;
+  tick();
+  assert(state == State::WaitZero);
+  assertStopped();
+  fake::adc = 1000;
+  for (int i = 0; i < 100; ++i) tick();
+  assert(state == State::WaitZero);  // No restart without a zero hold.
+  assertStopped();
+
+  resetFirmware();
+  startTune();
+  send('a');
+  assert(state == State::WaitZero);
+  assertStopped();
+
+  resetFirmware();
+  ready();
+  send('t');
+  fake::nowMs += config::kTuneArmTimeoutMs;
+  control(fake::nowMs, 0.02f);
+  assert(state == State::WaitZero);
+  assertStopped();
+
+  resetFirmware();
+  startTune();
+  for (int i = 0; i < 160 && state == State::Autotune; ++i) tick();
+  assert(state == State::NoFeedback);
+  assertStopped();
+
+  resetFirmware();
+  startTune();
+  tick(config::kTuneMaxRpm + 10);
+  assert(state == State::WaitZero);
+  assertStopped();
+
+  resetFirmware();
+  startTune();
+  ++invalidTransitions;
+  tick();
+  assert(state == State::WaitZero);
+  assertStopped();
+
+  resetFirmware();
+  startTune();
+  float rpm = 0;
+  for (int i = 0; i < 3000 && state == State::Autotune; ++i) {
+    rpm += (0.2f * fake::pwm - rpm) * (0.02f / 0.3f);
+    tick(rpm);
+  }
+  assert(tuner.status() == RelayTuner::Status::Success);
+  assert(state == State::WaitZero);
+  assertStopped();
+  Pid beforeApply = pid;
+  assert(fabsf(beforeApply.update(10, 0, 0.02f) - 10.6f) < 0.001f);
+  send('p');
+  assert(std::strstr(pendingMessage, "rejected"));
+  ready();
+  send('g');
+  assert(std::strstr(pendingMessage, "candidate Kp="));
+  send('p');
+  assert(std::strstr(pendingMessage, "applied in RAM"));
+  assertStopped();
+  Pid afterApply = pid;
+  const auto& gains = tuner.gains();
+  assert(fabsf(afterApply.update(1, 0, 0.02f) -
+               (gains.kp + gains.ki * 0.02f)) < 0.001f);
+
+  // Serial backpressure must not prevent a control update or zero-pot abort.
+  startTune();
+  fake::adc = 0;
+  Serial.txSpace = 0;
+  fake::nowMs += 20;
+  loop();
+  assert(state == State::WaitZero);
+  assertStopped();
+  testPersistenceCommands();
+  std::puts("Firmware interlock tests passed");
+}

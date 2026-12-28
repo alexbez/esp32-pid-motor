@@ -6,6 +6,10 @@ commands **output-shaft RPM**, from stopped to a configurable limit. Rotation
 is in one fixed direction; the encoder is on the motor shaft, before the 103:1
 gearbox. No external software libraries are needed.
 
+An optional **supervised PID autotune** mode can identify candidate gains using
+a bounded two-level PWM experiment. It is explicitly armed over Serial and never
+starts at boot or automatically changes your active PID gains.
+
 ## Electrical limits — check before connecting
 
 - Check your motor's **stall current at 12 V** against the actual driver board
@@ -75,6 +79,9 @@ Edit `include/Config.h`:
 - Set `kEncoderSign` so the selected motor direction measures **positive RPM**.
   `kReverseMotorWires` reverses the drive direction; recheck encoder polarity
   after changing it. Alternatively swap A/B or swap the motor leads.
+- Saved EEPROM gains override `kKp`, `kKi`, and `kKd` at boot. After editing
+  compiled gains, send `d` while stopped to activate the new defaults, then
+  `s` after rearming if they should also replace the saved gains.
 
 ## Build, upload, monitor
 
@@ -217,6 +224,8 @@ match your particular motor.
 ### 5. Establish the operating range and tune
 
 Start with `kKi = 0`, `kKd = 0`, and modest proportional gain as described below.
+If EEPROM contains saved gains, activate your newly compiled values with `d`
+while stopped before testing; reflashing alone need not erase the saved record.
 Find the lowest repeatable running speed without lingering in a stalled state.
 Raise the command gradually while watching measured RPM, PWM, supply current,
 and driver temperature; stop if ratings are approached or oscillation develops.
@@ -270,6 +279,218 @@ in saturation; derivative is on measurement to avoid setpoint kick. For slow
 speeds, longer measurement windows or encoder-period measurement may be needed.
 Commissioning changes to fault thresholds must not replace current limiting.
 
+## PID self-tuning (supervised relay autotune)
+
+Complete the hardware calibration procedure **before** using autotune. Encoder
+scale and polarity must already be correct, encoder signals must be clean, and
+the motor/driver current ratings must be compatible. Secure the mechanism, use
+a current-limited supply and physical cutoff, and stay at the bench throughout.
+The experiment intentionally oscillates speed. Do not use it on a mechanism
+where that motion is unsafe, or use the physical motor shaft as a hand brake.
+
+This is an on-demand commissioning tool, not continuous adaptive control.
+Results apply around the tested speed/load and are **not a stability guarantee**.
+Autotune itself never changes the active PID gains. Normal operation uses the
+last explicitly applied coefficients, or the saved/default coefficients loaded
+at boot.
+
+### Configure the experiment
+
+Edit `include/Config.h`, rebuild, and upload:
+
+| Setting | Initial value | Meaning |
+| --- | --- | --- |
+| `kTuneTargetRpm` | 20 | Fixed gearbox output-shaft target during tuning |
+| `kTuneBiasPwm` | 100 | Midpoint PWM, in 0–255 counts |
+| `kTuneStepPwm` | 30 | Relay half-step: initial outputs are 70 and 130 |
+| `kTuneHysteresisRpm` | 1 | Switch low at target + 1 RPM; high at target − 1 RPM |
+| `kTuneMaxRpm` | 40 | Software abort ceiling; also limited by `kMaxOutputRpm` |
+| `kTuneTimeoutS` | 60 | Maximum active experiment duration |
+| `kTuneArmTimeoutMs` | 30000 | Time allowed to enable an armed experiment |
+
+These settings are **unverified starting values for your motor**, not known
+operating points. Choose a target that the motor reaches comfortably and a bias
+near the steady PWM needed there. The low PWM must let speed fall below the
+lower threshold, and the high PWM must let it rise above the upper threshold.
+Both levels must be within 0–255 and within your safe current/mechanical limits.
+If both levels drive on the same side of the target, tuning will time out.
+Do not increase PWM until it oscillates without first checking current and load.
+
+The target must be greater than the positive hysteresis, and target + hysteresis
+must be below the effective speed ceiling. The step must be positive. Tune near
+a representative operating point with a secure, controlled load; start unloaded
+when commissioning unfamiliar hardware.
+
+**Unlike normal PID operation, relay PWM changes are deliberate steps and are
+not passed through the setpoint ramp.** The pot becomes an enable/stop input:
+raising it farther does not raise the fixed tuning target or adjust relay PWM.
+
+### Serial commands
+
+Open `pio device monitor --baud 115200` from the project directory (add
+`--port /dev/cu.YOUR_PORT` if needed). Type a **single lowercase character**;
+commands execute as soon as received, with no Enter required. CR/LF are ignored.
+If the monitor is in line-entry mode, press Enter to send the character.
+
+| Command | Action |
+| --- | --- |
+| `?` | Print command help |
+| `t` | Arm autotune only while `READY`, zero pot, PWM zero, shaft below 1 RPM |
+| `a` | Abort tuning or stop ordinary PID operation; zero-pot rearming required |
+| `g` | Report candidate Kp/Ki/Kd plus estimated Ku and period Tu, or last tuner status |
+| `p` | Apply a successful candidate **in RAM only**, while `READY` and stopped at zero |
+| `v` | Display currently active Kp/Ki/Kd without changing anything |
+| `s` | Save the **active** Kp/Ki/Kd to EEPROM |
+| `r` | Read, display, and apply saved EEPROM gains |
+| `d` | Activate compiled `Config.h` default gains in RAM; leave EEPROM unchanged |
+
+Commands `s`, `r`, and `d` also require `READY`, pot zero, PWM zero, and a stopped
+shaft (both raw and filtered feedback below 1 RPM in magnitude). Each accepted
+command disables the driver and enters `WAIT_ZERO`, including failed/no-op
+storage operations. Keep the pot down until `READY` before the next such command.
+They are rejected during motion, faults, and armed/active tuning.
+
+Do not send command words such as `tune`: each character is processed separately.
+Serial messages start with `#`; exclude those lines when parsing CSV. Status
+messages are nonblocking and latest-message-wins if several commands/events
+arrive before transmission; send `g` to retrieve the current candidate again.
+
+### Run and apply a tune
+
+1. Turn the pot fully down, wait for `READY`, and let the shaft stop. Send `t`.
+   Confirm `TUNE_ARMED`; PWM and STBY remain off. Any previous candidate is
+   discarded when a new run is armed.
+2. Keep the pot at zero for at least one control update (hold about half a second
+   in practice), then raise it until telemetry `pot` is above 0.05 with the
+   default deadband. This must happen within 30 seconds. The state becomes
+   `AUTOTUNE`, and relay drive starts on the following control update.
+3. Watch RPM, PWM, current, and the mechanism. Speed should cycle around 20 RPM
+   with the initial settings. The tuner ignores the first partial cycle and two
+   full warmup cycles, then collects six full cycles. Leave the pot steady above
+   zero; its position no longer selects RPM in this mode.
+4. **Abort active tuning** by turning the pot to zero or sending `a`.
+   While merely armed at zero, use `a` to cancel (or wait for the arm timeout).
+   Zero-pot abort is checked at the next nominal 20 ms control update; neither command
+   substitutes for a physical cutoff if the MCU hangs. The motor coasts.
+5. On success, the motor stops automatically and `WAIT_ZERO` is displayed.
+   Send `g` and record the candidate gains. On failure, it also stops and emits
+   a reason; do not apply gains from a failed run.
+6. Turn the pot fully down until `READY` and wait for the shaft to stop. Send `p`
+   to apply the candidate gains temporarily. The integral and derivative history
+   reset; **applying gains does not start the motor**.
+7. Raise the pot slightly to test normal PID control, then validate low/mid/high
+   reachable speeds and safe load changes as described in calibration. Stop for
+   oscillation, excessive current, or large PWM chatter. Derivative noise may
+   require reducing `Kd` manually, possibly to zero.
+8. To retain validated **active** gains after reset, return the pot to zero,
+   wait for `READY` and a stopped shaft, then send `s`. Confirm the
+   `EEPROM saved` or `EEPROM unchanged` response. Sending `s` before `p` saves
+   the old active gains, not the autotune candidate. Keep a source backup by
+   optionally copying validated values into `kKp`, `kKi`, and `kKd`; their units
+   already match. Reset clears the candidate but restores saved active gains,
+   or compiled defaults if no valid record exists.
+
+### Method and rejection criteria
+
+The tuner uses the existing filtered RPM signal and alternates PWM around its
+bias with hysteresis. For relay half-step `d`, mean measured oscillation
+half-amplitude `a`, and mean full-cycle period `Tu` in seconds, it estimates:
+
+- `Ku ≈ 4*d / (pi*a)`
+- Tyreus–Luyben PID: `Kp = Ku/2.2`, `Ki = Kp/(2.2*Tu)`, `Kd = Kp*Tu/6.3`
+
+These are describing-function approximations. Bias asymmetry, hysteresis,
+friction, nonlinear load, feedback filtering, quantization, and PWM limitations
+can all affect the estimate. Even repeatable cycles do not prove the candidate
+PID will be stable. Autotune does not calibrate encoder counts or discover a
+safe motor current limit.
+
+The tuner rejects periods under 0.12 seconds, half-amplitudes smaller than the
+configured hysteresis, and cycle period/amplitude ranges larger than 35% of
+their respective six-cycle means. Error messages include:
+
+- `invalid_settings`: target/limits or PWM levels are invalid.
+- `timeout`: no accepted experiment completed within the configured duration;
+  check whether relay levels actually bracket the target.
+- `inconsistent_cycles` / `insufficient_oscillation`: noisy, unstable, or
+  undersampled response; inspect hardware and operating point before retrying.
+- `invalid_sample`: nonfinite data, a nonpositive interval, or a gap over 250 ms.
+- `speed_limit` or the raw-speed/encoder-error abort message: excessive forward
+  RPM, reverse RPM below −1, or a new invalid encoder transition.
+
+Raw and filtered speeds are checked against the lower of `kTuneMaxRpm` and
+`kMaxOutputRpm`. These checks stop drive, not the shaft instantaneously; they
+are software abort thresholds, **not guaranteed physical speed limits**.
+No-feedback shutdown also remains active during tuning, at **any nonzero PWM**
+when measured speed stays below 1 RPM for three continuous seconds. At very low
+targets this may abort a tune intentionally. Failures/aborts require zero-pot
+rearming and never fall straight back into running PID with a high pot.
+
+## PID EEPROM persistence and defaults
+
+ESP32 has no dedicated byte-addressable EEPROM chip. This firmware uses the
+Arduino-ESP32 **EEPROM emulation library**, backed by internal flash/NVS, in a
+dedicated `motor_pid` namespace. No external EEPROM hardware is required.
+
+### Common workflows
+
+Send one character at a time and wait for the status response:
+
+- **Save an autotune result:** `p` to apply the successful candidate; validate
+  normal motor operation; stop at zero, wait for `READY`, then `s` to save.
+  `v` displays the active values you are saving. The candidate reported by `g`
+  and the active values reported by `v` can differ.
+- **Reload saved gains:** stop at zero, wait for `READY`, then `r`.
+  It reads/validates the EEPROM record, prints its Kp/Ki/Kd, and applies it in RAM
+  with PID history reset. It does not write EEPROM or start the motor.
+- **Use compiled defaults temporarily:** stop at zero, wait for `READY`,
+  then `d`. Defaults are `kKp`, `kKi`, and `kKd` from `include/Config.h`
+  (initially 1.0, 3.0, and 0.0). Previously saved gains remain in EEPROM
+  and will be loaded again on reset or with `r`.
+- **Make defaults persistent:** send `d`, keep the pot at zero until `READY`,
+  then send `s`. This replaces the saved coefficients with the compiled defaults;
+  it does not erase or modify `Config.h`.
+
+Accepted `s`/`r`/`d` commands all require the zero-pot hold again before normal
+operation or another stopped-only command. Do not send `ds` as a batch: `s`
+will be rejected while the controller is still in `WAIT_ZERO`.
+
+### Startup and failure behavior
+
+At every boot, the driver is disabled before storage is initialized:
+
+1. A valid saved record is loaded and its gains become active.
+2. Empty, incompatible, or corrupt storage falls back to compiled defaults.
+   A storage initialization failure also uses defaults and reports EEPROM
+   unavailable. These are fallback coefficients, not guaranteed-safe tuning.
+3. The normal `WAIT_ZERO` startup interlock still applies; loading gains
+   never bypasses it. Use `v` to inspect the active values.
+
+The stored 24-byte record includes a magic value, format version, three 32-bit
+floating-point coefficients, and CRC32 for accidental corruption detection.
+NaN, infinity, and negative coefficients are rejected even with a valid CRC.
+Record validity does **not** establish that gains are suitable or stable for
+your motor. Only the gains are saved, not encoder calibration, pins, speed
+limits, relay settings, PID history, or candidate identification results.
+
+Saving unchanged data skips the flash commit. Flash has finite endurance:
+save only after deliberate tuning changes, not periodically. EEPROM commits
+can block, so storage commands are restricted to the stopped state with STBY
+low. Keep power stable until the save response appears.
+
+If `r` encounters an invalid record, active gains remain unchanged; it does not
+silently apply defaults. Use `d` if that is what you want. A failed save leaves
+active gains unchanged and disables further storage access until reboot, so
+an unsaved RAM buffer cannot be mistaken for a successful persistent save.
+After a write/power failure, reboot and inspect the startup message and `v`;
+do not assume the previous or new record necessarily survived. Invalid data
+will fall back to defaults.
+
+Normal firmware uploads usually preserve NVS; a full flash erase, changed
+partition layout, or incompatible record version may invalidate saved values.
+After changing motor, encoder scaling, or load, revalidate gains even if the
+old record still passes integrity checks.
+
 ## Serial telemetry
 
 CSV at 115200 baud, nominally 10 Hz:
@@ -284,16 +505,40 @@ ms,state,pot,requested_rpm,setpoint_rpm,raw_rpm,rpm,pwm,encoder_errors
 quadrature transition count. All RPM values refer to the output shaft.
 `READY` includes both idle and running. Samples are dropped if the serial TX
 buffer lacks room, so serial output does not intentionally block the control loop.
+During `TUNE_ARMED` the motor is off; during `AUTOTUNE`, `setpoint_rpm` is the
+fixed tuning target and `pwm` is the relay output. `requested_rpm` still shows
+the pot-derived normal command but is **not** the active tuning target.
+Additional status/result lines start with `#`.
 
-## Host-side PID tests
+## Host-side control tests
 
-Requires a C++11 compiler; no ESP32 hardware is needed:
+Requires Python 3 and a C++11 compiler; no ESP32 hardware is needed. Run from
+the project directory:
 
 ```sh
-c++ -std=c++11 -Wall -Wextra -Werror -Iinclude tests/test_pid.cpp -o /tmp/esp32-pid-test
-/tmp/esp32-pid-test
+python3 tests/run_host_tests.py
+python3 tests/run_host_tests.py --sanitize
 ```
 
-These check PID arithmetic, time scaling, saturation, anti-windup, derivative
-behavior, invalid input handling, and reset. They do not test the wiring,
-interrupt timing, ADC behavior, physical motor response, or fault-state machine.
+The second command additionally requires compiler support for AddressSanitizer
+and UndefinedBehaviorSanitizer. The runner treats warnings as errors, exits
+nonzero on a failure, and removes its temporary binaries. Set `CXX` to select
+a different compiler if needed.
+
+- `test_pid.cpp`: arithmetic, timing, saturation, anti-windup, derivative,
+  invalid inputs, reset, and runtime gain updates.
+- `test_autotune.cpp`: synthetic-plant convergence and candidate formulas,
+  output bounds, timeout, overspeed, invalid data/settings, abort, and rejection
+  of inconsistent cycles.
+- `test_storage.cpp`: save/load round trips, simulated reboot, unchanged-save
+  suppression, invalid/missing/corrupt/version-mismatched data, gain validation,
+  and initialization/commit failure behavior.
+- `test_firmware.cpp`: actual firmware compiled against minimal Arduino fakes;
+  verifies arm/enable, zero/serial abort, rearming, armed timeout, no-feedback
+  and speed/encoder faults, successful stop, stopped-only gain application,
+  control progress under serial backpressure, stopped-only EEPROM commands,
+  boot fallback/loading, saved versus temporary defaults, and storage failures.
+
+These tests do not validate electrical wiring, real interrupt timing, actual
+ADC/UART/flash behavior, motor current, or physical closed-loop stability. Bench
+validation is required before relying on autotuned gains.
