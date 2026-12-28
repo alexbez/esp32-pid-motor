@@ -1,7 +1,7 @@
 #include <cassert>
 #include <cstdio>
 
-#include "../src/TDisplayDashboard.cpp"
+#include "../src/TftDashboard.cpp"
 
 namespace fake {
 int pins[49]{};
@@ -16,30 +16,34 @@ unsigned frames = 0, spriteDeletes = 0;
 
 int main() {
   DashboardSnapshot data;
-  assert(!publishTDisplayDashboard(data));  // Not initialized.
+  assert(!publishTftDashboard(data));  // Not initialized.
   fake::spriteOk = false;
-  assert(!beginTDisplayDashboard());
+  assert(!beginTftDashboard());
   fake::spriteOk = true;
   fake::queueOk = false;
-  assert(!beginTDisplayDashboard());
+  assert(!beginTftDashboard());
   assert(fake::spriteDeletes == 1);
   fake::queueOk = true;
   fake::taskOk = false;
-  assert(!beginTDisplayDashboard());
+  assert(!beginTftDashboard());
   assert(snapshots == nullptr && fake::spriteDeletes == 2);
   fake::taskOk = true;
-  assert(beginTDisplayDashboard());
+  assert(beginTftDashboard());
   assert(fake::workerCore == 0 && fake::workerStack >= 4096);
   assert(fake::queue.itemSize == sizeof(DashboardSnapshot));
+#if defined(MOTOR_TDISPLAY_S3)
   assert(fake::pins[config::kDisplayPowerPin] == HIGH);
   assert(fake::pins[config::kDisplayBacklightPin] == HIGH);
+#else
+  assert(config::kDisplayPowerPin == -1 && config::kDisplayBacklightPin == -1);
+#endif
 
   data.nowMs = 100;
   data.actualRpm = 10;
-  assert(publishTDisplayDashboard(data));
+  assert(publishTftDashboard(data));
   data.nowMs = 200;
   data.actualRpm = 20;
-  assert(publishTDisplayDashboard(data));  // Overwrites instead of waiting for rendering.
+  assert(publishTftDashboard(data));  // Overwrites instead of waiting for rendering.
   assert(fake::frames == 0);
   try {
     fake::worker(nullptr);  // Render the queued frame, then stop at the empty queue.

@@ -15,18 +15,18 @@ uint32_t nowMs = 0;
 }
 FakeSerial Serial;
 
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
 namespace fake {
 bool displayInitOk = true;
 bool displayPublishOk = true;
 unsigned displayPublishes = 0;
 DashboardSnapshot lastDisplay;
 }
-bool beginTDisplayDashboard() {
+bool beginTftDashboard() {
   assert(fake::pwm == 0 && fake::pins[config::kStandbyPin] == LOW);
   return fake::displayInitOk;
 }
-bool publishTDisplayDashboard(const DashboardSnapshot& data) {
+bool publishTftDashboard(const DashboardSnapshot& data) {
   ++fake::displayPublishes;
   fake::lastDisplay = data;
   return fake::displayPublishOk;
@@ -54,7 +54,7 @@ void resetFirmware(bool eraseEeprom = true) {
   potFraction = rawPotFraction = requestedRpm = setpointRpm = rawRpm = measuredRpm = 0;
   pendingMessage[0] = '\0';
   latestStatusMessage[0] = '\0';
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
   dashboardReady = dashboardPublished = false;
   lastDashboardMs = 0;
   fake::displayPublishes = 0;
@@ -97,7 +97,7 @@ void assertGains(float kp, float ki, float kd) {
 }
 
 void testStatusIndication() {
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
   resetFirmware();
   assertStopped();
   assert(fake::ledWrites == 0 && fake::displayPublishes == 1);

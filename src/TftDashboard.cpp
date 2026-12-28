@@ -1,4 +1,5 @@
-#if defined(MOTOR_TDISPLAY_S3)
+#include "Config.h"
+#if defined(MOTOR_HAS_TFT)
 
 #include <Arduino.h>
 #include <TFT_eSPI.h>
@@ -6,8 +7,7 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 
-#include "Config.h"
-#include "TDisplayDashboard.h"
+#include "TftDashboard.h"
 
 namespace {
 TFT_eSPI tft;
@@ -15,6 +15,7 @@ TFT_eSprite canvas(&tft);
 QueueHandle_t snapshots = nullptr;
 SpeedHistory history;
 
+#if defined(MOTOR_TDISPLAY_S3)
 // Panel register data from LilyGO's examples/tft/tft.ino, LCD_MODULE_CMD_1.
 // https://github.com/Xinyuan-LilyGO/T-Display-S3/blob/main/examples/tft/tft.ino
 void initializeVendorPanel() {
@@ -36,31 +37,42 @@ void initializeVendorPanel() {
   }
 }
 
+#endif
+
 void displayTask(void*) {
   DashboardSnapshot data;
   for (;;) {
     if (xQueueReceive(snapshots, &data, portMAX_DELAY) == pdTRUE) {
       history.add(data.nowMs, data.targetRpm, data.actualRpm);
-      dashboard::render(canvas, data, history);
+      dashboard::render(canvas, data, history,
+                         config::kDisplayCompact ? dashboard::Layout::Compact
+                                                 : dashboard::Layout::Wide);
       canvas.pushSprite(0, 0);
     }
   }
 }
 }  // namespace
 
-bool beginTDisplayDashboard() {
-  pinMode(config::kDisplayPowerPin, OUTPUT);
-  digitalWrite(config::kDisplayPowerPin, HIGH);
+bool beginTftDashboard() {
+  if (config::kDisplayPowerPin >= 0) {
+    pinMode(config::kDisplayPowerPin, OUTPUT);
+    digitalWrite(config::kDisplayPowerPin, HIGH);
+  }
   tft.init();
+#if defined(MOTOR_TDISPLAY_S3)
   if (config::kDisplayUseVendorInit) initializeVendorPanel();
-  tft.setRotation(3);  // Landscape, 320x170, matching LilyGO's example.
+#endif
+  tft.setRotation(config::kDisplayRotation);
   tft.fillScreen(dashboard::kBackground);
-  pinMode(config::kDisplayBacklightPin, OUTPUT);
-  digitalWrite(config::kDisplayBacklightPin, HIGH);
+  if (config::kDisplayBacklightPin >= 0) {
+    pinMode(config::kDisplayBacklightPin, OUTPUT);
+    digitalWrite(config::kDisplayBacklightPin, HIGH);
+  }
   canvas.setColorDepth(16);  // TFT_eSPI uses PSRAM for the sprite when available.
-  if (!canvas.createSprite(320, 170)) {
+  if (!canvas.createSprite(config::kDisplayWidth, config::kDisplayHeight)) {
     tft.setTextColor(dashboard::kRed, dashboard::kBackground);
-    tft.drawString("Display memory error: use Serial", 4, 4, 2);
+    tft.drawString("LCD memory error", 2, 2, 1);
+    tft.drawString("Use Serial status", 2, 12, 1);
     return false;
   }
   snapshots = xQueueCreate(1, sizeof(DashboardSnapshot));
@@ -79,7 +91,7 @@ bool beginTDisplayDashboard() {
   return true;
 }
 
-bool publishTDisplayDashboard(const DashboardSnapshot& snapshot) {
+bool publishTftDashboard(const DashboardSnapshot& snapshot) {
   return snapshots && xQueueOverwrite(snapshots, &snapshot) == pdPASS;
 }
 

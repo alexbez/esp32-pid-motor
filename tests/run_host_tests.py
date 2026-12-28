@@ -26,9 +26,12 @@ def main():
             ("storage", "storage", []), ("status_led", "status_led", []),
             ("dashboard", "dashboard", []), ("pinmap", "pinmap", []),
             ("pinmap_lilygo", "pinmap", ["-DMOTOR_TDISPLAY_S3=1"]),
+            ("pinmap_st7735", "pinmap", ["-DMOTOR_ST7735=1"]),
             ("firmware", "firmware", []),
             ("firmware_lilygo", "firmware", ["-DMOTOR_TDISPLAY_S3=1"]),
+            ("firmware_st7735", "firmware", ["-DMOTOR_ST7735=1"]),
             ("display_worker", "display_worker", ["-DMOTOR_TDISPLAY_S3=1"]),
+            ("display_worker_st7735", "display_worker", ["-DMOTOR_ST7735=1"]),
         ]
         for name, source, extra_flags in suites:
             binary = Path(directory) / name

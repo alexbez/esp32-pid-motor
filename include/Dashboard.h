@@ -67,6 +67,16 @@ constexpr int kPlotY = 83;
 constexpr int kPlotWidth = 288;
 constexpr int kPlotHeight = 59;
 
+enum class Layout { Wide, Compact };
+struct PlotArea {
+  int x;
+  int y;
+  int width;
+  int height;
+};
+constexpr PlotArea kWidePlot{kPlotX, kPlotY, kPlotWidth, kPlotHeight};
+constexpr PlotArea kCompactPlot{22, 75, 135, 32};
+
 inline const char* statusLabel(State state, int pwm) {
   switch (state) {
     case State::WaitZero: return "WAIT_ZERO";
@@ -90,22 +100,22 @@ inline uint16_t statusColor(State state) {
 }
 
 // -1 marks a sample older than the window. Unsigned age handles millis wrap.
-inline int plotX(uint32_t nowMs, uint32_t sampleMs) {
+inline int plotX(uint32_t nowMs, uint32_t sampleMs, const PlotArea& area = kWidePlot) {
   const uint32_t age = nowMs - sampleMs;
   if (age > SpeedHistory::kWindowMs) return -1;
-  return kPlotX + kPlotWidth - 1 -
-         static_cast<int>(age * static_cast<uint32_t>(kPlotWidth - 1) /
+  return area.x + area.width - 1 -
+         static_cast<int>(age * static_cast<uint32_t>(area.width - 1) /
                           SpeedHistory::kWindowMs);
 }
 
-inline int plotY(float rpm, float minimum, float maximum) {
+inline int plotY(float rpm, float minimum, float maximum, const PlotArea& area = kWidePlot) {
   if (!std::isfinite(rpm) || !std::isfinite(minimum) || !std::isfinite(maximum) ||
-      maximum <= minimum) return kPlotY + kPlotHeight - 1;
+      maximum <= minimum) return area.y + area.height - 1;
   const double fraction = (static_cast<double>(rpm) - minimum) /
                           (static_cast<double>(maximum) - minimum);
   const double clipped = fraction < 0 ? 0 : (fraction > 1 ? 1 : fraction);
-  return kPlotY + kPlotHeight - 1 -
-         static_cast<int>(std::lround(clipped * (kPlotHeight - 1)));
+  return area.y + area.height - 1 -
+         static_cast<int>(std::lround(clipped * (area.height - 1)));
 }
 
 inline void formatRpm(char* text, size_t length, float rpm) {
@@ -118,9 +128,60 @@ inline void formatRpm(char* text, size_t length, float rpm) {
   }
 }
 
+template <typename Canvas>
+void renderGraph(Canvas& canvas, const DashboardSnapshot& data,
+                 const SpeedHistory& history, const PlotArea& area) {
+  const float scale = std::isfinite(data.maxRpm) && data.maxRpm > 0 ? data.maxRpm : 60;
+  const float minimum = -0.1f * scale, maximum = 1.2f * scale;
+  char text[32];
+  canvas.setTextColor(kWhite, kBackground);
+  std::snprintf(text, sizeof(text), "%.0f", maximum);
+  canvas.drawString(text, 0, area.y, 1);
+  std::snprintf(text, sizeof(text), "%.0f", minimum);
+  canvas.drawString(text, 0, area.y + area.height - 8, 1);
+  canvas.drawRect(area.x - 1, area.y - 1, area.width + 2, area.height + 2, kGrid);
+  const int zeroY = plotY(0, minimum, maximum, area);
+  canvas.drawLine(area.x, zeroY, area.x + area.width - 1, zeroY, kGrid);
+  int previousX = -1, previousActual = 0, previousTarget = 0;
+  for (size_t i = 0; i < history.size(); ++i) {
+    const auto& sample = history.at(i);
+    const int x = plotX(data.nowMs, sample.timeMs, area);
+    if (x < 0) {
+      previousX = -1;
+      continue;
+    }
+    const int actualY = plotY(sample.actual, minimum, maximum, area);
+    const int targetY = plotY(sample.target, minimum, maximum, area);
+    if (previousX >= 0) {
+      canvas.drawLine(previousX, previousTarget, x, targetY, kYellow);
+      canvas.drawLine(previousX, previousActual, x, actualY, kGreen);
+    }
+    previousX = x;
+    previousActual = actualY;
+    previousTarget = targetY;
+  }
+}
+
+template <typename Canvas>
+void renderMessage(Canvas& canvas, const char* message, int x, int y,
+                   size_t columns, int lineHeight) {
+  if (columns < 3 || columns > 51) return;
+  canvas.setTextColor(kWhite, kBackground);
+  if (message[0] == '#' && message[1] == ' ') message += 2;
+  for (int row = 0; row < 2; ++row) {
+    char line[52]{};
+    const size_t remaining = std::strlen(message);
+    const size_t count = remaining > columns ? columns : remaining;
+    std::memcpy(line, message, count);
+    if (row == 1 && remaining > columns) std::memcpy(line + columns - 3, "...", 3);
+    canvas.drawString(line, x, y + row * lineHeight, 1);
+    message += count;
+  }
+}
+
 // Canvas is a TFT_eSprite on hardware; host tests use a recording canvas.
 template <typename Canvas>
-void render(Canvas& canvas, const DashboardSnapshot& data, const SpeedHistory& history) {
+void renderWide(Canvas& canvas, const DashboardSnapshot& data, const SpeedHistory& history) {
   canvas.fillSprite(kBackground);
   canvas.setTextColor(kWhite, kBackground);
   canvas.drawString("MOTOR / LILYGO", 4, 0, 2);
@@ -150,46 +211,50 @@ void render(Canvas& canvas, const DashboardSnapshot& data, const SpeedHistory& h
   canvas.drawString("TARGET", 60, 74, 1);
   canvas.setTextColor(kWhite, kBackground);
   canvas.drawString("12s", 295, 74, 1);
-  const float scale = std::isfinite(data.maxRpm) && data.maxRpm > 0 ? data.maxRpm : 60;
-  const float minimum = -0.1f * scale, maximum = 1.2f * scale;
-  std::snprintf(text, sizeof(text), "%.0f", maximum);
-  canvas.drawString(text, 0, kPlotY, 1);
-  std::snprintf(text, sizeof(text), "%.0f", minimum);
-  canvas.drawString(text, 0, kPlotY + kPlotHeight - 8, 1);
-  canvas.drawRect(kPlotX - 1, kPlotY - 1, kPlotWidth + 2, kPlotHeight + 2, kGrid);
-  const int zeroY = plotY(0, minimum, maximum);
-  canvas.drawLine(kPlotX, zeroY, kPlotX + kPlotWidth - 1, zeroY, kGrid);
+  renderGraph(canvas, data, history, kWidePlot);
+  renderMessage(canvas, data.message, 4, 149, 51, 10);
+}
 
-  int previousX = -1, previousActual = 0, previousTarget = 0;
-  for (size_t i = 0; i < history.size(); ++i) {
-    const auto& sample = history.at(i);
-    const int x = plotX(data.nowMs, sample.timeMs);
-    if (x < 0) {
-      previousX = -1;
-      continue;
-    }
-    const int actualY = plotY(sample.actual, minimum, maximum);
-    const int targetY = plotY(sample.target, minimum, maximum);
-    if (previousX >= 0) {
-      canvas.drawLine(previousX, previousTarget, x, targetY, kYellow);
-      canvas.drawLine(previousX, previousActual, x, actualY, kGreen);
-    }
-    previousX = x;
-    previousActual = actualY;
-    previousTarget = targetY;
-  }
+template <typename Canvas>
+void renderCompact(Canvas& canvas, const DashboardSnapshot& data, const SpeedHistory& history) {
+  canvas.fillSprite(kBackground);
+  canvas.setTextColor(kWhite, kBackground);
+  canvas.drawString("ESP32", 2, 0, 1);
+  canvas.setTextColor(statusColor(data.state), kBackground);
+  canvas.drawString(statusLabel(data.state, data.pwm), 88, 0, 1);
+  canvas.setTextColor(kYellow, kBackground);
+  canvas.drawString("SET RPM", 2, 11, 1);
+  char text[64], rpm[16];
+  formatRpm(rpm, sizeof(rpm), data.commandRpm);
+  canvas.drawString(rpm, 2, 20, 2);
+  canvas.setTextColor(kGreen, kBackground);
+  canvas.drawString("ACT RPM", 82, 11, 1);
+  formatRpm(rpm, sizeof(rpm), data.actualRpm);
+  canvas.drawString(rpm, 82, 20, 2);
 
   canvas.setTextColor(kWhite, kBackground);
-  const char* message = data.message;
-  if (message[0] == '#' && message[1] == ' ') message += 2;
-  for (int row = 0; row < 2; ++row) {
-    char line[52]{};
-    const size_t remaining = std::strlen(message);
-    const size_t count = remaining > 51 ? 51 : remaining;
-    std::memcpy(line, message, count);
-    if (row == 1 && remaining > 51) std::memcpy(line + 48, "...", 3);
-    canvas.drawString(line, 4, 149 + row * 10, 1);
-    message += count;
-  }
+  std::snprintf(text, sizeof(text), "Kp:%.3g Ki:%.3g", data.gains.kp, data.gains.ki);
+  canvas.drawString(text, 2, 38, 1);
+  std::snprintf(text, sizeof(text), "Kd:%.3g PWM:%d", data.gains.kd, data.pwm);
+  canvas.drawString(text, 2, 47, 1);
+  formatRpm(rpm, sizeof(rpm), data.targetRpm);
+  std::snprintf(text, sizeof(text), "Target:%s rpm", rpm);
+  canvas.drawString(text, 2, 56, 1);
+
+  canvas.setTextColor(kGreen, kBackground);
+  canvas.drawString("ACT", 24, 65, 1);
+  canvas.setTextColor(kYellow, kBackground);
+  canvas.drawString("TARGET", 48, 65, 1);
+  canvas.setTextColor(kWhite, kBackground);
+  canvas.drawString("12s", 139, 65, 1);
+  renderGraph(canvas, data, history, kCompactPlot);
+  renderMessage(canvas, data.message, 2, 110, 26, 9);
+}
+
+template <typename Canvas>
+void render(Canvas& canvas, const DashboardSnapshot& data, const SpeedHistory& history,
+            Layout layout = Layout::Wide) {
+  if (layout == Layout::Compact) renderCompact(canvas, data, history);
+  else renderWide(canvas, data, history);
 }
 }  // namespace dashboard

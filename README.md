@@ -1,13 +1,14 @@
-# ESP32-S3 JGA25-370 PID speed controller
+# ESP32 JGA25-370 PID speed controller
 
-PlatformIO / Arduino firmware for an **ESP32-S3-DevKitC-1** or
-**LilyGO T-Display S3**, controlling a JGA25-370 12 V geared DC motor through
-TB6612FNG channel A. A 10 kΩ potentiometer
+PlatformIO / Arduino firmware for a **classic ESP32 DevKit with an external
+ST7735 TFT**, **ESP32-S3-DevKitC-1**, or **LilyGO T-Display S3**.
+It controls a JGA25-370 12 V geared DC motor through TB6612FNG channel A.
+A 10 kΩ potentiometer
 commands **output-shaft RPM**, from stopped to a configurable limit. Rotation
 is in one fixed direction; the encoder is on the motor shaft, before the 103:1
-gearbox. DevKitC-1 uses its onboard RGB LED for status; the LilyGO target uses
-its LCD for status, live speed traces, and PID/command readouts.
-DevKitC-1 needs no external libraries; LilyGO uses pinned TFT_eSPI.
+gearbox. DevKitC-1 uses its onboard RGB LED for status; both TFT targets use
+their screens for status, live speed traces, and PID/command readouts.
+DevKitC-1 needs no external libraries; the LCD targets use pinned TFT_eSPI.
 
 An optional **supervised PID autotune** mode can identify candidate gains using
 a bounded two-level PWM experiment. It is explicitly armed over Serial and never
@@ -33,6 +34,13 @@ starts at boot or automatically changes your active PID gains.
   no onboard pullups to a higher voltage. Do not assume encoder wire colors.
 
 ## Supported boards and migration from classic ESP32
+
+| Environment | Controller and status display |
+| --- | --- |
+| `esp32-s3-devkitc-1` (default) | S3 DevKitC-1, native USB, onboard RGB |
+| `esp32-s3-devkitc-1-uart` | S3 DevKitC-1, USB-to-UART bridge, onboard RGB |
+| `lilygo-t-display-s3` | Standard T-Display S3, onboard 320×170 landscape LCD |
+| `esp32-st7735` | Classic ESP32-WROOM-32 DevKit, external 128×160 ST7735/ST7735S SPI TFT |
 
 The **default** PlatformIO board profile is `esp32-s3-devkitc-1`: **8 MB Quad-SPI flash,
 PSRAM disabled** (N8 profile). Match the flash/memory settings to your actual
@@ -62,10 +70,14 @@ It has a different motor pin map and uses the LCD instead of RGB. See the
 dedicated LilyGO section below. This is **not** a target for T-Display AMOLED,
 Pro, MIDI, or touch controls.
 
+The `esp32-st7735` environment is for a **classic ESP32**, not S3. It uses the
+`esp32dev` profile (4 MB flash, no PSRAM required) and its own motor and SPI
+pin map. See the external-TFT section below before connecting either device.
+
 ## Wiring
 
-Disconnect power while wiring. This table is for **DevKitC-1 only**; use the
-LilyGO table below when building `lilygo-t-display-s3`.
+Disconnect power while wiring. This table is for **S3 DevKitC-1 only**; use the
+dedicated LilyGO or external-ST7735 tables below for those targets.
 
 | Connection | DevKitC-1 / supply |
 | --- | --- |
@@ -110,8 +122,8 @@ Confirm the seller's diagram and encoder PCB markings before connecting power.
 | White | Motor M2 / nominal motor − | TB6612 AO2, **not directly to GND** |
 | Blue | Encoder VCC | Regulated encoder supply; use 3.3 V only if the encoder supports it |
 | Black | Encoder GND | Common ESP32 / TB6612 / supply ground |
-| Yellow | Encoder signal; assign to A/C1 for this example | Encoder A: LilyGO GPIO2 or DevKitC-1 GPIO5 |
-| Green | Other encoder signal; assign to B/C2 for this example | Encoder B: LilyGO GPIO10 or DevKitC-1 GPIO6 |
+| Yellow | Encoder signal; assign to A/C1 for this example | Encoder A: LilyGO GPIO2, S3 DevKitC-1 GPIO5, classic ESP32/ST7735 GPIO32 |
+| Green | Other encoder signal; assign to B/C2 for this example | Encoder B: LilyGO GPIO10, S3 DevKitC-1 GPIO6, classic ESP32/ST7735 GPIO33 |
 
 Yellow/green A/B naming can be reversed in a supplier's diagram. Once the two
 signal leads are positively identified, exchanging A and B changes the measured
@@ -222,8 +234,8 @@ again. Initial boot messages may be missed: reset with the monitor open or send
 
 ## Onboard RGB status LED
 
-This section applies to the DevKitC-1 targets only. LilyGO never sends RGB data:
-GPIO38 is its LCD backlight.
+This section applies to the S3 DevKitC-1 targets only. Neither LCD target sends
+RGB LED data; LilyGO GPIO38 is its LCD backlight.
 
 | Controller condition | RGB indication |
 | --- | --- |
@@ -372,6 +384,131 @@ Recheck calibration and validate PID behavior on the new board. The screen can
 freeze or show stale values during a fault/hang; it does not replace current
 limiting or the motor-power cutoff.
 
+## Classic ESP32 with external 1.8-inch SPI TFT
+
+Select **`esp32-st7735`** for a classic ESP32 DevKit / ESP32-WROOM-32 and a
+**128×160 ST7735/ST7735S SPI RGB TFT**. It uses landscape rotation, so the
+dashboard canvas is **160×128**. This is a fourth target; the existing S3 and
+LilyGO environments and default target are preserved.
+
+The smaller screen displays the same information as LilyGO, rearranged rather
+than shrinking the larger layout:
+
+- Controller state at the top, including running, idle, rearm, tuning, and fault.
+- Set and actual output-shaft RPM in larger numeric text.
+- Active Kp/Ki/Kd, raw PWM 0–255, and the ramped/fixed PID target.
+- Green actual-speed and yellow PID-target traces over the same **12-second**
+  window and the same vertical scale relative to `kMaxOutputRpm`.
+- The latest retained status message in two 26-character lines. Longer
+  messages end in `...`; read the complete message over Serial.
+
+During normal operation SET is the potentiometer request; during active
+autotuning it is the fixed tuning command. The graph plots the active PID
+target, not the pre-ramp request. Gains displayed are active coefficients,
+not an unapplied candidate. All existing serial/PID/EEPROM commands and safety
+interlocks remain available.
+
+### Classic ESP32 motor wiring
+
+Do not use either S3 pin map with this target:
+
+| Signal | Classic ESP32 pin |
+| --- | --- |
+| 10 kΩ potentiometer wiper | GPIO34 (ADC1) |
+| Potentiometer outer terminals | 3.3 V / GND |
+| Encoder A / B | GPIO32 / GPIO33 |
+| TB6612 PWMA | GPIO25 |
+| TB6612 AIN1 / AIN2 | GPIO26 / GPIO27 |
+| TB6612 STBY | GPIO14, external 10 kΩ pulldown to GND |
+| TB6612 VCC / VM | 3.3 V logic / separate current-limited 12 V motor supply |
+| Grounds | Common ESP32, display, encoder, and motor-supply ground |
+
+GPIO34 is input-only and has no internal pull-up/down; the potentiometer must
+provide a defined wiper voltage. Encoder outputs must remain 3.3 V-compatible.
+The boot strapping pins, flash pins, and UART0 pins are not used for these
+motor or display signals.
+
+### External TFT wiring
+
+| TFT label (common alternatives) | Connection |
+| --- | --- |
+| VCC | Module-rated regulated supply; 3.3 V for a 3.3 V-compatible module |
+| GND | Common GND |
+| SCK / SCL / CLK | GPIO18 |
+| SDA / DIN / MOSI | GPIO23 |
+| CS / TFT_CS | GPIO21 |
+| DC / A0 / RS | GPIO22 |
+| RES / RST / RESET | GPIO19 |
+| LED / BL / BLK | Appropriate external backlight supply/current limiting |
+| SDO / MISO, if present | Not connected; this target is write-only |
+
+**SCL and SDA on this SPI display are SPI clock and MOSI, not I2C.**
+`A0` is the display's digital data/command input, not an ESP32 analog input.
+Connect the LCD reset to GPIO19, not to the ESP32 EN/reset line.
+
+TFT logic uses **3.3 V signals**. Breakouts differ: some include a regulator and
+backlight resistor, while bare modules need external current limiting. Verify
+the module's power/backlight specification; a module requiring 5 V VCC still
+must not drive 5 V into ESP32 inputs. Never connect any display pin to 12 V.
+Do **not** power a bare backlight directly from a GPIO. This target does not
+control backlight brightness; use the module's suitable supply/resistor, or
+a properly designed transistor driver if adding brightness control later.
+
+The screen uses the classic ESP32's hardware SPI bus on the listed pins.
+Motor and TFT pins are separate. SD-card slots and touch controllers on
+combined modules are not configured; leave SD cards out and follow the
+module's requirements for keeping unused device chip-selects inactive.
+
+### Panel settings and initialization
+
+The target uses `espressif32@6.9.0`, `board = esp32dev`, and
+`bodmer/TFT_eSPI@2.5.43`. Configuration is in **`include/ST7735Setup.h`** and
+is applied through this environment's build flags; do not modify library files
+inside `.pio/libdeps`.
+
+The starting settings are **ST7735_BLACKTAB**, 128×160 portrait dimensions,
+RGB color order, and a conservative **10 MHz SPI clock**. Tab names are driver
+profiles; the color of protective film is not a reliable hardware identifier.
+For shifted, mirrored, or incorrectly colored output, check the module's
+datasheet and select exactly one appropriate profile (such as REDTAB or
+GREENTAB) in that header. If red/blue are exchanged, adjust `TFT_RGB_ORDER`;
+if colors are inverted, select the appropriate inversion option. Rebuild and
+upload after changing settings. This target does not autodetect panel variants
+and is not an ST7789/ILI9341 configuration.
+
+### Build, upload, and monitor
+
+From the project directory, with motor power disconnected:
+
+```sh
+pio run --environment esp32-st7735
+pio run --environment esp32-st7735 --target upload --upload-port /dev/cu.usbserial-YOUR_PORT
+pio device monitor --environment esp32-st7735 --port /dev/cu.usbserial-YOUR_PORT --baud 115200
+```
+
+Use `pio device list` to find the actual port; classic ESP32 normally uses its
+USB-to-UART bridge, not S3 native USB. If upload does not connect, hold BOOT
+while starting upload and release once writing begins. Do not flash this
+environment onto the connected LilyGO/S3: it is a different chip target.
+
+### Rendering and verification
+
+The LCD targets share `src/TftDashboard.cpp` and the history/snapshot model.
+Classic ESP32 allocates an approximately **40 KiB 16-bit sprite in internal
+RAM**, with no PSRAM requirement. The display task runs on core 0 and receives
+up to 10 snapshots/s through a one-slot overwrite queue; motor control stays
+on core 1 with no LCD drawing in its loop. SPI transfers may take tens of
+milliseconds, so rendering is asynchronous relative to control, and stale
+intermediate snapshots are dropped. LCD initialization delays occur only
+before control starts, with the driver disabled.
+
+As on LilyGO, allocation/task failures are reported over Serial and the
+existing controller interlocks remain active. No software check can prove
+that the external panel is wired correctly or updating. Verify status text,
+gain changes, set/actual values, graph direction/scale, and stop behavior on
+the actual hardware before connecting a motor load. A frozen graph is not an
+emergency-stop mechanism; keep the physical motor-power cutoff.
+
 ## Operation and commissioning
 
 1. Secure the motor with its load disconnected and output shaft clear. Start
@@ -431,7 +568,7 @@ match your particular motor.
 
 1. With motor power still disconnected, open the 115200-baud monitor. Sweep the
    pot slowly and allow about one second for the filtered `pot` column to settle.
-   It should rise monotonically from near 0 to near 1. The ESP32-S3 ADC is
+   It should rise monotonically from near 0 to near 1. The ESP32 ADC is
    not a precision voltmeter and may saturate before the pot reaches its end.
 2. Confirm the minimum position reads comfortably below `kPotZeroThreshold`
    (default 0.03). Above that deadband, the requested speed is
@@ -820,10 +957,10 @@ a different compiler if needed.
 - `test_status_led.cpp`: status colors, blink boundaries/rates, brightness,
   timer extremes, and suppression of redundant LED writes.
 - `test_dashboard.cpp`: history wrap/duplicate timestamps, 12-second window,
-  coordinate clipping and extreme inputs, numeric/PID/status fields, messages,
-  and distinct actual/target traces.
-- `test_pinmap.cpp`: both boards' motor-pin uniqueness and LilyGO LCD/reserved
-  pin separation.
+  coordinate clipping and extreme inputs, wide/compact layout bounds and fields,
+  wrapped messages, and distinct actual/target traces.
+- `test_pinmap.cpp`: all board motor-pin maps, uniqueness, reserved pins,
+  and both LCD buses' separation from motor and encoder pins.
 - `test_display_worker.cpp`: actual LCD worker code with fake TFT/FreeRTOS;
   sprite/queue/task failure handling, core-0 task selection, one-slot overwrite
   behavior, and rendering the newest snapshot rather than a stale backlog.
@@ -833,9 +970,10 @@ a different compiler if needed.
   control progress under serial backpressure, stopped-only EEPROM commands,
   boot fallback/loading, automatic default persistence and corrupt-record repair,
   no repeated boot writes, saved versus temporary defaults, storage failures,
-  and onboard RGB state-to-output integration. It also runs with the LilyGO
-  configuration to verify RGB suppression, screen snapshots, message retention,
+  and onboard RGB state-to-output integration. It also runs with both LCD
+  configurations to verify RGB suppression, screen snapshots, message retention,
   display update-rate limits, and operation when display initialization fails.
+  Worker tests also run for both the LilyGO and classic ESP32/ST7735 targets.
 
 These tests do not validate electrical wiring, real interrupt timing, actual
 ADC/USB/UART/flash/RMT/LCD behavior, LED wiring, motor current, or physical closed-loop

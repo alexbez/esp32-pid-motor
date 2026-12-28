@@ -1,17 +1,17 @@
 #include <Arduino.h>
 #include <EEPROM.h>
 #include <driver/gpio.h>
-#if !defined(MOTOR_TDISPLAY_S3)
+#include "Config.h"
+#if !defined(MOTOR_HAS_TFT)
 #include <esp32-hal-rgb-led.h>
 #endif
 
-#include "Config.h"
 #include "Pid.h"
 #include "PidStore.h"
 #include "RelayTuner.h"
 #include "StatusLed.h"
-#if defined(MOTOR_TDISPLAY_S3)
-#include "TDisplayDashboard.h"
+#if defined(MOTOR_HAS_TFT)
+#include "TftDashboard.h"
 #endif
 
 namespace {
@@ -45,7 +45,7 @@ GainStore gainStore(pidEeprom);
 RelayTuner tuner;
 char pendingMessage[128]{};
 char latestStatusMessage[128]{};
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
 bool dashboardReady = false;
 bool dashboardPublished = false;
 uint32_t lastDashboardMs = 0;
@@ -70,8 +70,8 @@ float measuredRpm = 0.0f;
 int duty = 0;
 
 void updateStatusLed(uint32_t nowMs) {
-#if defined(MOTOR_TDISPLAY_S3)
-  (void)nowMs;  // GPIO38 is the LCD backlight; never emit RGB data on this target.
+#if defined(MOTOR_HAS_TFT)
+  (void)nowMs;  // LCD targets use the screen, never RGB output.
 #else
   if (!config::kStatusLedEnabled) return;
   statusLed.update(state, duty > 0, nowMs, config::kStatusLedBrightness,
@@ -83,7 +83,7 @@ void updateStatusLed(uint32_t nowMs) {
 }
 
 void publishDashboard(uint32_t nowMs) {
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
   if (!dashboardReady ||
       (dashboardPublished && nowMs - lastDashboardMs < config::kDisplayPeriodMs)) return;
   DashboardSnapshot data;
@@ -96,7 +96,7 @@ void publishDashboard(uint32_t nowMs) {
   data.maxRpm = config::kMaxOutputRpm;
   data.pwm = duty;
   snprintf(data.message, sizeof(data.message), "%s", latestStatusMessage);
-  publishTDisplayDashboard(data);  // Depth-one overwrite; never wait for rendering.
+  publishTftDashboard(data);  // Depth-one overwrite; never wait for rendering.
   dashboardPublished = true;
   lastDashboardMs = nowMs;
 #else
@@ -439,8 +439,8 @@ void setup() {
   // Storage initialization/loading happens with STBY low, before encoder interrupts.
   const char* bootGainMessage = loadBootGains();
   rememberStatusMessage(bootGainMessage);
-#if defined(MOTOR_TDISPLAY_S3)
-  dashboardReady = beginTDisplayDashboard();  // Startup delays happen while stopped.
+#if defined(MOTOR_HAS_TFT)
+  dashboardReady = beginTftDashboard();  // Startup delays happen while stopped.
 #endif
 
   pinMode(config::kPotPin, INPUT);
@@ -460,7 +460,7 @@ void setup() {
   Serial.println("# Output-shaft RPM; turn potentiometer to zero to arm.");
   Serial.println("# ?=commands; s=save EEPROM; r=load EEPROM; d=defaults; v=active gains");
   Serial.println("ms,state,pot,requested_rpm,setpoint_rpm,raw_rpm,rpm,pwm,encoder_errors");
-#if defined(MOTOR_TDISPLAY_S3)
+#if defined(MOTOR_HAS_TFT)
   if (!dashboardReady) queueMessage("LCD unavailable; controller active, use Serial status");
 #endif
   publishDashboard(millis());
