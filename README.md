@@ -96,6 +96,64 @@ consider motor suppression capacitors. Tie unused channel B inputs/PWM low;
 leave its outputs disconnected. STBY is shared by both channels. Ensure the
 breakout does not force STBY high against the ESP32/pulldown.
 
+## DC motor and encoder wire colors
+
+The JGA25-370 encoder motor usually has **six leads**: two for the brushed motor
+and four for the encoder (VCC, GND, A, B). **Colors are not standardized.**
+The table below is a common example, not a verified pinout for your particular
+motor. The 12 V rating and 103:1 gearbox ratio do not identify the harness wiring.
+Confirm the seller's diagram and encoder PCB markings before connecting power.
+
+| Example wire color | Function in this common scheme | Project connection |
+| --- | --- | --- |
+| Red | Motor M1 / nominal motor + | TB6612 AO1 |
+| White | Motor M2 / nominal motor − | TB6612 AO2, **not directly to GND** |
+| Blue | Encoder VCC | Regulated encoder supply; use 3.3 V only if the encoder supports it |
+| Black | Encoder GND | Common ESP32 / TB6612 / supply ground |
+| Yellow | Encoder signal; assign to A/C1 for this example | Encoder A: LilyGO GPIO2 or DevKitC-1 GPIO5 |
+| Green | Other encoder signal; assign to B/C2 for this example | Encoder B: LilyGO GPIO10 or DevKitC-1 GPIO6 |
+
+Yellow/green A/B naming can be reversed in a supplier's diagram. Once the two
+signal leads are positively identified, exchanging A and B changes the measured
+direction, not the encoder supply polarity. Check that the selected forward
+motor direction produces positive RPM, as described in calibration.
+
+**Important variant example:** another published JGA25-370 harness uses
+**black for encoder VCC and blue for encoder GND**, rather than the blue-VCC /
+black-GND scheme above. Other motor harnesses can also use black as a motor
+lead. Never infer that a black wire is ground, or that a white wire is a motor
+lead, without checking the actual assembly.
+
+Reference examples illustrating the disagreement:
+
+- [Agarwal JGA25-370 wiring](https://www.agarwalelectronics.com/product/jga25-370-25ga370-micro-metal-gear-motor/):
+  red/white motor, blue encoder VCC, black encoder GND, yellow/green signals.
+- [WAVGAT JGA25-370 wiring](https://wavgat.com/product/jga25-370-dc-gear-motor-12v-170rpm-25mm-encoder-dc-reduction-motor-for-robot-smart-car/):
+  red/white motor, black encoder VCC, blue encoder GND, yellow A, green B.
+
+### Verify the leads before applying power
+
+1. Disconnect USB, motor supply, and encoder power. Look for PCB labels such
+   as `M1/M2`, `M+/M−`, `VCC/V+`, `GND`, and `A/B` or `C1/C2`. Compare the
+   connector orientation with the exact supplier diagram; color order is not
+   a universal connector pin numbering scheme.
+2. Trace the motor pair to the motor's brush terminals where accessible.
+   An unpowered continuity/resistance check can corroborate those connections,
+   but resistance readings alone do not identify encoder VCC versus GND.
+   If the supply pins remain uncertain, obtain the motor's wiring diagram
+   instead of finding them by trial-and-error powering.
+3. Power the encoder only at its specified voltage. **Never apply the motor's
+   12 V to encoder VCC, A, or B.** ESP32 inputs must remain 3.3 V-compatible:
+   use level shifting for 5 V push-pull signals, and check onboard pull-ups
+   before using 3.3 V pull-ups with open-collector outputs.
+4. Connect the verified motor pair to AO1/AO2. Both are driven H-bridge outputs;
+   neither motor lead is a permanent ground. To reverse physical direction,
+   power down and swap only these two motor leads, or use
+   `kReverseMotorWires`. **Never swap encoder VCC and GND.**
+5. During the first brief unloaded run, verify positive measured RPM. Stop
+   immediately if it is negative, then correct A/B order or `kEncoderSign`
+   before continuing PID operation or autotuning.
+
 ## Configure before running
 
 Edit `include/Config.h`:
